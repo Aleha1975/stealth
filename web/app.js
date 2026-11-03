@@ -570,11 +570,18 @@ const confirmHopLoss = q => { const dec = Number.isInteger(q.destDecimals) ? q.d
 const hopCtx = async (HM, f, hit, o) => ({ eth: ethApi(f, hit.stealthPriv), getUtxos: HM.makeGetUtxos(), authUsed: HM.makeAuthUsed(C, chainRpc), countPriorHops: HM.makeCountPriorHops(C, chainRpc), txKnown: HM.makeTxKnown(), store: HM.idbStore(), stealth: f.stealth, b0: f.b0, priv: hit.stealthPriv, chain: C, api: API, words: await HM.loadWords(), loadZjs: HM.sharedZjs, waitReceipt, randomNonce: randomBytes32,
   confirmQuote: q => confirmRebuiltQuote(q), confirmLoss: q => confirmHopLoss(q), balance: async () => (await getBalances(rpcBatch, USDC, [f.stealth])).get(f.stealth.toLowerCase()).usdc, onProgress: (s, m) => hopProgress(f, s, m), ...o });
 // the chain's public RPC, plain: the node's own error is kept (chainRpc/rpcOne turn it into "did not answer"), e.rpc = true when the node ANSWERED with an error (a refused transaction), unset on a network failure. Reads and sends of a stealth key's ETH transactions; never the wallet's provider.
-const ethRpc = async (method, params) => {
-  const r = await fetch(C.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: timeoutSignal(30000) });
+const ethRpcAt = async (url, method, params) => {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: timeoutSignal(30000) });
   const j = await r.json().catch(() => null); if (!j || typeof j !== "object") throw new Error("the chain RPC did not answer (" + r.status + ")");
-  if (j.error) throw Object.assign(new Error((j.error && j.error.message) || "rpc error"), { rpc: true, code: j.error && j.error.code });
+  if (j.error) { const c = j.error.code, m = (j.error && j.error.message) || "rpc error"; throw Object.assign(new Error(m), { rpc: true, code: c, limited: r.status === 429 || r.status === 503 || c === -32011 || (c === -32005 && !/more than|results|range/i.test(String(m))) }); }      // limited = a rate-limit answer (same classes as zec-hop.js rpcOnce), not a verdict on the request
   if (j.result === undefined) throw new Error("the chain RPC gave no result"); return j.result;
+};
+// READS fail over along chain.rpcs (a network failure, a non-JSON answer, no result or a rate-limit answer goes to the next endpoint; any other node answer is final). The BROADCAST is never fanned out or retried here: eth_sendRawTransaction goes to ONE endpoint (C.rpc) per attempt, exactly as before, and eth-send.js sendSettled / txStatus decide what an unclear outcome means.
+const ETH_READS = new Set(["eth_getBalance", "eth_getTransactionCount", "eth_call", "eth_getTransactionReceipt", "eth_blockNumber", "eth_gasPrice", "eth_feeHistory"]);
+const ethRpc = async (method, params) => {
+  if (!ETH_READS.has(method)) return ethRpcAt(C.rpc, method, params);
+  let last; for (const u of [].concat(C.rpcs || C.rpc)) { try { return await ethRpcAt(u, method, params); } catch (e) { if (e.rpc && !e.limited) throw e; last = e; } }
+  throw last;
 };
 const ethApi = (f, priv) => ({ prepare: ({ to, value }) => ETH.prepareSend(ethRpc, { priv, chainId: C.chainId, from: f.stealth, to, value }), send: tx => ETH.sendRaw(ethRpc, tx), status: tx => ETH.txStatus(ethRpc, { from: f.stealth, hash: tx.hash, nonce: tx.nonce }), balance: async () => BigInt(await ethRpc("eth_getBalance", [f.stealth, "latest"])) });
 const rpcOne = async (method, params) => { try { return await readChain(method, params); } catch { throw new Error("the chain RPC did not answer"); } };      // 1181 I-1: no usable result = "did not answer"; retry + fail-over over chain.rpcs, never the wallet (reads here may name a stealth address)

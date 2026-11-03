@@ -61,6 +61,7 @@ class Chain:
         def rpc1(u, method, params, t):
             e = self.eps[u]; self.calls.append((u, method))
             if e.get("fail"): raise RuntimeError("down")
+            if e.get("limit"): e["hits"] = e.get("hits", 0) + 1; raise urllib.error.HTTPError(u, e["limit"], "Too Many Requests", {}, None)     # rate-limit burst: HTTP 429/503
             if e.get("once_fail") and method == "eth_getLogs":
                 e["once_fail"] = False; raise RuntimeError("down once")
             if method == "eth_blockNumber": return hex(e["head"])
@@ -802,6 +803,59 @@ code = "\n".join(l.split("#")[0] for l in ng.splitlines())
 wl = code[code.index("location ~ \\.wasm$"):]
 check("I-3 no include mime.types / outer types{} (no duplicate-extension warning)", "include mime.types" not in code and code.count("types {") == 1)
 check("I-3 the .wasm location serves application/wasm via empty types{} + default_type", "types { }" in wl and "default_type application/wasm" in wl)
+
+# ---- rate-limit back-off per endpoint (rel-D): 1 s, doubling, cap 60 s, reset on success; the trust rules do not change
+m = load(); A = {"head": 100, "logs": []}; B = {"head": 100, "logs": []}; C = {"head": 100, "logs": []}
+Chain(m, {"A": A, "B": B, "C": C})
+check("bo: nothing backing off at the start", m._bo == {} and m._bo_wait() == 0)
+m._bo_note("A", True); d1 = m._bo["A"][0]; m._bo["A"][1] = 0; m._bo_note("A", True); d2 = m._bo["A"][0]
+check("bo: 1 s first, then doubled", d1 == 1.0 and d2 == 2.0)
+m._bo["A"][1] = time.monotonic() + 5; m._bo_note("A", True)
+check("bo: a refusal inside an open window does not double it again", m._bo["A"][0] == 2.0)
+for _ in range(10): m._bo["A"][1] = 0; m._bo_note("A", True)
+check("bo: capped at 60 s", m._bo["A"][0] == 60.0)
+m._bo_note("A", False)
+check("bo: reset on the first success", "A" not in m._bo)
+for code in (429, 503):
+    m = load(); ch0 = Chain(m, {"A": {"head": 100, "logs": [], "limit": code}, "B": {"head": 100, "logs": []}})
+    try: m.rpc("eth_blockNumber", [], 5, only="A"); r = None
+    except m.Backoff: r = True
+    except Exception: r = False
+    check("bo: HTTP %d is a rate limit (Backoff error, window opens)" % code, r and m._bo["A"][0] == 1.0)
+    try: m.rpc("eth_blockNumber", [], 5, only="A"); r = None
+    except m.Backoff: r = True
+    except Exception: r = False
+    check("bo: inside the window the indexer thread sends nothing to A (1 call in total)", r and sum(1 for c in ch0.calls if c[0] == "A") == 1)
+for msg, want in (("{'code': -32005, 'message': 'rate limit'}", True), ("{'code': -32011, 'message': 'limit'}", True), ("{'code': -32005, 'message': 'query returned more than 10000 results'}", False), ("{'code': -32000, 'message': 'bad'}", False)):
+    check("bo: JSON-RPC error classified: %s" % msg[:40], m._limited(RuntimeError(msg)) == want)
+# a 429 burst on one of three endpoints: the index keeps moving over the other two, A is left alone, the window grows, then it resets when A recovers
+m = load(); lg = mk_log(40, 0, S(1), PAYER, 7_000_000)
+A = {"head": 100, "logs": [lg], "limit": 429}; B = {"head": 100, "logs": [lg]}; C = {"head": 100, "logs": [lg]}
+ch = Chain(m, {"A": A, "B": B, "C": C})
+run_loop(m, until=lambda: meta_get(m, "head") == "100", limit=15)
+check("bo burst: head_done reached 100 over B and C while A answers 429", meta_get(m, "head") == "100" and count(m) == 1)
+time.sleep(2.2)
+hits_a = A.get("hits", 0)
+check("bo burst: A was asked rarely (back-off), not once per iteration (iterations run every 0.02 s)", 1 <= hits_a <= 4)
+check("bo burst: the window for A has grown beyond the first second", "A" in m._bo and m._bo["A"][0] >= 2.0)
+B["head"] = C["head"] = 120; A["head"] = 120
+run_loop_t = time.time()
+t0 = time.time()
+while time.time() - t0 < 8 and meta_get(m, "head") != "120": time.sleep(0.05)
+check("bo burst: the index keeps moving (120) while A is still limited", meta_get(m, "head") == "120")
+A.pop("limit"); t0 = time.time()
+while time.time() - t0 < 12 and "A" in m._bo: time.sleep(0.05)
+check("bo burst: A recovers -> its back-off is reset", "A" not in m._bo)
+# trust rules: A limited, B on another chain, C honest -> only ONE honest endpoint is left, so head_done must not move on its word
+m = load(); Chain(m, {"A": {"head": 100, "logs": [], "limit": 429}, "B": {"head": 100, "logs": [], "salt": "evil"}, "C": {"head": 100, "logs": []}})
+run_loop(m, secs=1.5)
+check("bo trust: one honest endpoint (A limited, B disagrees) does not move head_done", meta_get(m, "head") in (None, "0") and count(m) == 0)
+# the sleep before the next iteration follows the window only while fewer than NEED endpoints are free
+m = load(); Chain(m, {"A": {"head": 5, "logs": []}, "B": {"head": 5, "logs": []}, "C": {"head": 5, "logs": []}})
+m._bo_note("A", True)
+check("bo wait: one of three backing off (two still free) -> no extra sleep", m._bo_wait() == 0)
+m._bo_note("B", True)
+check("bo wait: two of three backing off (fewer than NEED free) -> sleep to the nearest window end", 0 < m._bo_wait() <= 1.0)
 
 print("%d passed, %d failed" % (ok, fail), flush=True)
 os._exit(1 if fail else 0)      # the indexer threads of the fakes are daemons: a normal interpreter exit can abort (Python 3.9, exit 134) after all checks passed
