@@ -132,3 +132,33 @@ h2.left{text-align:left;margin:0}
 @keyframes nx{0%,100%{box-shadow:0 0 0 0 rgba(255,255,255,.45)}50%{box-shadow:0 0 0 7px rgba(255,255,255,0),0 0 18px rgba(255,255,255,.25)}}
 .btn.ghost.next{border-color:#fff}
 @media (prefers-reduced-motion:reduce){.btn.next,.wallet.next{animation:none;outline:2px solid #fff;outline-offset:3px}}
+/* ---- quantum-ready */
+.qbadge{display:inline-flex;align-items:center;gap:10px;margin:0 auto 26px;padding:7px 16px 7px 10px;border-radius:999px;font-size:13px;color:#fff;background:rgba(0,0,0,.55);border:1px solid rgba(111,224,168,.45);box-shadow:0 0 24px rgba(111,224,168,.12);transition:border-color .2s,background .2s}
+.qbadge:hover{border-color:var(--pos);background:rgba(111,224,168,.08)}
+.qbadge svg{width:18px;height:18px;fill:none;stroke:var(--pos);stroke-width:1.4;stroke-linejoin:round}
+.qbadge span{font-weight:500;letter-spacing:.01em}
+.qbadge i{font-style:normal;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--ink-faint);padding-left:10px;border-left:1px solid var(--line-strong)}
+#quantum .lead.c{text-align:center;margin-bottom:40px}
+.qgrid{align-items:stretch}
+.qcard{margin:0;border:1px solid var(--line);border-radius:20px;padding:26px 22px;background:linear-gradient(160deg,rgba(255,255,255,.06),rgba(255,255,255,.015) 60%);min-width:0}
+.qcard figcaption{font-size:13.5px;color:var(--ink-soft);text-align:center;margin-top:14px}
+.qd{display:block;width:100%;max-width:400px;height:auto;margin:0 auto}
+.qd rect{fill:rgba(255,255,255,.04);stroke:rgba(255,255,255,.24);stroke-width:1}
+.qd rect.pq{fill:rgba(111,224,168,.07);stroke:rgba(111,224,168,.6)}
+.qd path{stroke:rgba(255,255,255,.45);stroke-width:1.2;fill:none}
+.qd marker path{fill:rgba(255,255,255,.6);stroke:none}
+.qd text{fill:#fff;font-family:var(--sans);font-size:14px}
+.qd text.s{fill:var(--ink-soft);font-size:11.5px}
+.qd text.g{fill:var(--pos);font-size:11.5px}.qd text.w{fill:var(--warn);font-size:11.5px}
+.qcmp{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:18px}
+.qcmp caption{text-align:left;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);padding-bottom:12px}
+.qcmp th,.qcmp td{padding:12px 8px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+.qcmp thead th{font-weight:400;font-size:12.5px;color:var(--ink-faint);border-top:0;padding-top:0}
+.qcmp tbody th{font-weight:400;color:#fff}
+.qcmp td.ok{color:var(--pos)}.qcmp td.bad{color:var(--warn)}
+.qcmp td.ok::before,.qcmp td.bad::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:8px;vertical-align:1px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.qchecks li{font-size:14.5px;padding:12px 0 12px 30px}.qchecks li::before{top:18px}
+.qfine{max-width:640px;margin-left:auto;margin-right:auto;line-height:1.6}.qfine a{color:var(--ink-soft);text-decoration:underline;text-underline-offset:3px}
+.qtag{display:inline-block;font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--pos);border:1px solid rgba(111,224,168,.45);border-radius:999px;padding:1px 8px;margin-right:6px;vertical-align:1px}
+@media (max-width:760px){.qcard{padding:20px 14px}.qcmp{font-size:13.5px}.qcmp th,.qcmp td{padding:10px 6px}}
