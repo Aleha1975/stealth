@@ -4,9 +4,6 @@
 Per chain checks:
   indexer   GET <idx>/stealth-api/head answers; lag in blocks (chain_head - head) and age in seconds (now - ts) under thresholds
   relayer   GET <rel>/stealth-api/relay/stats answers; relayer native balance >= threshold (eth_getBalance on the chain RPC from chains.json / env)
-  rpc       EVERY endpoint of the chain is probed each run, in parallel (eth_blockNumber + eth_chainId, 8 s): a wrong chainId counts as down. Per-endpoint latency/status goes to the state file (state["rpc"]).
-            Alert <name>:rpc-endpoints when fewer than 2 endpoints answer correctly (a chain with one configured endpoint: when it is down); <name>:rpc-one-down (lower priority) when exactly one is down;
-            <name>:rpc-spread when the answering endpoints are more than STEALTH_WATCH_RPC_SPREAD blocks apart
   log       relayer log: new lines containing "ALERT" or "reverted" since the previous run (byte offset kept in the state file)
 Alerts: ONE Telegram message per run (all new problems together). The same alert key is re-sent at most once per ALERT_REPEAT_S (6 h);
 when a key that was alerting is healthy again a single "recovered" message is sent. State: JSON file (atomic write).
@@ -17,18 +14,14 @@ Env:
   STEALTH_WATCH_STATE    default /opt/stealth/data-watch/watch_state.json
   STEALTH_WATCH_MAX_LAG_BLOCKS[_<name>]  default 60 (base) / 400 (rh)      STEALTH_WATCH_MAX_AGE_S  default 120
   STEALTH_WATCH_REPEAT_S default 21600
-  STEALTH_WATCH_RPCS_<name>  comma separated endpoints to probe for that chain (default: chains.json rpcs of the chain)      STEALTH_WATCH_RPC_SPREAD  default 100 blocks
 Exit code is always 0 (a oneshot unit must not flap); problems are reported through notify()."""
-import concurrent.futures, hashlib, json, os, re, sys, time, urllib.request
-from urllib.parse import urlparse
+import hashlib, json, os, re, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 E = os.environ
 STATE_FILE = E.get("STEALTH_WATCH_STATE", "/opt/stealth/data-watch/watch_state.json")
 REPEAT_S = int(E.get("STEALTH_WATCH_REPEAT_S", str(6 * 3600)))
 MAX_AGE = int(E.get("STEALTH_WATCH_MAX_AGE_S", "120"))
-RPC_SPREAD = int(E.get("STEALTH_WATCH_RPC_SPREAD", "100"))         # 100 blocks = about 10 s of rh blocks (104 ms), 200 s of base blocks (2 s): a node that far behind serves stale state
-RPC_PROBE_S = 8                                                    # per request; the two requests of one endpoint run one after the other, all endpoints in parallel
 ALERT_TEMPLATES = ("relayer balance low", "state save failed", "nonce gap fill failed", "sanctions list is older than", "sanctions list reload failed", "sanctions list missing",
                    "receipt wait failed", "fee sent but main failed", "nonce lock deadline exceeded",
                    "state load failed", "unsure table full", "send in flight at lock deadline",
@@ -57,39 +50,6 @@ def rpc(urls, method, params, timeout=10):
         except Exception as e:
             last = e
     raise RuntimeError(str(last)[:100])
-
-
-def rpc_urls(n, ch):
-    env = E.get("STEALTH_WATCH_RPCS_" + n, "")
-    return list(dict.fromkeys(u.strip() for u in env.split(",") if u.strip())) or list(dict.fromkeys(ch.get("rpcs", [])))
-
-
-def probe_rpc(u, want_id):
-    """One endpoint: {"ok", "ms", "block", "err"}. ok only when eth_blockNumber answers a number and eth_chainId equals the chain's id."""
-    t0 = time.time()
-    try:
-        blk = int(rpc([u], "eth_blockNumber", [], RPC_PROBE_S), 16); cid = int(rpc([u], "eth_chainId", [], RPC_PROBE_S), 16)
-        ms = int((time.time() - t0) * 1000)
-        if cid != want_id: return {"ok": False, "ms": ms, "block": blk, "err": "chainId %d, expected %d" % (cid, want_id)}
-        return {"ok": True, "ms": ms, "block": blk, "err": None}
-    except Exception as e:
-        return {"ok": False, "ms": int((time.time() - t0) * 1000), "block": None, "err": str(e)[:80]}
-
-
-def check_rpcs(n, ch, st):
-    """Probes every endpoint of chain n, records them in st["rpc"][n] (keyed by host: a URL may carry a key and never goes to the state file or a message). Returns {alert_key: message}."""
-    urls = rpc_urls(n, ch); probs = {}
-    if not urls: return probs
-    with concurrent.futures.ThreadPoolExecutor(len(urls)) as ex: res = list(ex.map(lambda u: probe_rpc(u, int(ch["id"])), urls))
-    names = [urlparse(u).hostname or u[:30] for u in urls]; names = [x if names.count(x) == 1 else "%s#%d" % (x, i) for i, x in enumerate(names)]
-    st.setdefault("rpc", {})[n] = {nm: dict(r, at=int(time.time())) for nm, r in zip(names, res)}
-    up = [nm for nm, r in zip(names, res) if r["ok"]]; down = ["%s (%s)" % (nm, r["err"]) for nm, r in zip(names, res) if not r["ok"]]; need = min(2, len(urls))
-    if len(up) < need: probs[n + ":rpc-endpoints"] = "[%s] only %d of %d RPC endpoints answer correctly (need %d); down: %s" % (n, len(up), len(urls), need, ", ".join(down))
-    elif len(down) == 1: probs[n + ":rpc-one-down"] = "[%s] (lower priority) one RPC endpoint is down: %s; %d still answer" % (n, down[0], len(up))
-    blocks = [r["block"] for r in res if r["ok"]]
-    if len(blocks) > 1 and max(blocks) - min(blocks) > RPC_SPREAD:
-        probs[n + ":rpc-spread"] = "[%s] RPC endpoints are %d blocks apart (max %d): %s" % (n, max(blocks) - min(blocks), RPC_SPREAD, ", ".join("%s %d" % (nm, r["block"]) for nm, r in zip(names, res) if r["ok"]))
-    return probs
 
 
 def notify(text):
@@ -142,13 +102,11 @@ def check_chain(c, st):
         if age is not None and age > MAX_AGE: probs[n + ":idx-age"] = "[%s] indexer last update %d s ago (max %d)" % (n, age, MAX_AGE)
     except Exception as e:
         probs[n + ":idx-down"] = "[%s] indexer not answering: %s" % (n, str(e)[:80])
-    try: probs.update(check_rpcs(n, ch, st))
-    except Exception as e: probs[n + ":rpc-probe"] = "[%s] cannot probe the RPC endpoints: %s" % (n, str(e)[:80])
     # relayer + balance
     try:
         s = get_json(c["rel"] + "/stealth-api/relay/stats")
         try:
-            urls = list(dict.fromkeys([u for u in [os.environ.get(k) for k in ch.get("rpc_env", [])] + ch.get("rpcs", []) if u] + rpc_urls(n, ch)))      # the probed endpoints too: one limited endpoint no longer raises "cannot read relayer balance"
+            urls = [u for u in [os.environ.get(k) for k in ch.get("rpc_env", [])] + ch.get("rpcs", []) if u]
             bal = int(rpc(urls, "eth_getBalance", [s["relayer"], "latest"]), 16) / 1e18
             if bal < c["min_eth"]: probs[n + ":balance"] = "[%s] relayer %s balance %.6f ETH < %.6f" % (n, s["relayer"], bal, c["min_eth"])
         except Exception as e:

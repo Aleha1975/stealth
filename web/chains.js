@@ -24,7 +24,7 @@ export const CHAINS = {
     stealthPay: "0x6f488f9036519b9eb0f3db98b76c2c1b02b08ac7",   // v3, deployed 2026-10-29, Sourcify exact match
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     block_ms: 104,                                       // measured (server/chains.json), see base
-    rpcs: ["https://rpc.mainnet.chain.robinhood.com", "https://rpc-robinhood.globalstake.io", "https://robinhood.api.pocket.network"],   // read fail-over order; the official one limits per IP, the two community nodes answer the topic-filtered 2M-block getLogs of the hop counter (audit/rel-D-rpc-resilience.md). No keyed URL in web/
+    rpcs: ["https://rpc.mainnet.chain.robinhood.com"],
     api: "/stealth-api/rh",                              // nginx: /stealth-api/rh/ -> RH indexer :3883 / relayer :3884
     privateWithdraw: true,
     oneClick: { assetId: "nep141:hood-0x5fc5360d0400a0fd4f2af552add042d716f1d168.omft.near" },

@@ -17,7 +17,7 @@ API (127.0.0.1:3873, за nginx как /stealth-api/):
   GET /receipt?tx=0x..                        -> {status: 1|0|null}
   GET /usdc-domain                            -> {domain_separator, chain, token}
 """
-import gzip, json, os, re, socket, sqlite3, sys, threading, time, urllib.error, urllib.request
+import gzip, json, os, re, socket, sqlite3, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -104,48 +104,6 @@ def rpc1(u, method, params, timeout):
     return d["result"]
 
 
-# Откат (back-off) по точке при лимите запросов: HTTP 429/503 или JSON-RPC -32005/-32011 (кроме -32005 про размер ответа: это не лимит). Раньше цикл повторял запрос в тот же лимит с полной скоростью (537 ответов 429 за 2 суток, audit/rel-D-rpc-resilience.md).
-# Окно 1 с, вдвое дольше после каждого нового отказа, потолок 60 с (дольше минуты точка уже не «в лимите», а лежит -- это видит сторож), сброс при первом успешном ответе. Пока окно открыто, ПОТОК ИНДЕКСАТОРА этой точке запросов не шлёт: она просто не голосует.
-# Правила доверия не меняются: head_done движется только по хэшу, который назвали NEED точек (agreed), точка в откате ничего не подтверждает.
-BO_START, BO_CAP = 1.0, 60.0
-_bo = {}                        # url -> [окно в секундах, monotonic до которого точку не спрашиваем]
-_bo_logged = {}                 # url -> monotonic последней строки журнала по этой точке (не чаще раза в WAIT_ALERT_S)
-_bo_lock = threading.Lock()
-class Backoff(RuntimeError): pass
-
-
-def _limited(e):
-    if isinstance(e, urllib.error.HTTPError): return e.code in (429, 503)
-    sx = str(e); return bool(re.search(r"-32011|-32005", sx)) and not re.search(r"more than|results|range|size|exceed", sx, re.I)
-
-
-def _bo_log(u, msg):
-    if time.monotonic() - _bo_logged.get(u, -WAIT_ALERT_S) >= WAIT_ALERT_S:          # URL может нести ключ: в журнал только хост
-        _bo_logged[u] = time.monotonic(); print("rpc back-off %s: %s" % (urlparse(u).hostname, msg), flush=True)
-
-
-def _bo_note(u, limited):
-    with _bo_lock:
-        now = time.monotonic(); st = _bo.get(u)
-        if limited:
-            if st is None: st = _bo[u] = [0.0, 0.0]
-            if now >= st[1]:                                    # растёт только после истёкшего окна: параллельные запросы API одной пачкой не удваивают его
-                st[0] = BO_START if st[0] == 0 else min(BO_CAP, st[0] * 2); st[1] = now + st[0]; _bo_log(u, "rate limited, no requests for %g s" % st[0])
-        elif st is not None:
-            del _bo[u]; _bo_log(u, "answered again, back-off reset")
-
-
-def _bo_active(u):
-    st = _bo.get(u); return st is not None and time.monotonic() < st[1]
-
-
-def _bo_wait():
-    """Сколько ещё ждать перед следующей итерацией: пока точек вне отката меньше NEED, итерация всё равно не соберёт согласие -- спим до ближайшего конца окна, а не стучим каждые POLL с."""
-    with _bo_lock:
-        now = time.monotonic(); rem = [st[1] - now for u, st in _bo.items() if u in RPCS and st[1] > now]
-        return min(rem) if rem and len(RPCS) - len(rem) < NEED else 0.0
-
-
 _rot = 0                        # с какой точки начинать: сдвигается после сбоя итерации, чтобы одна больная первая точка не держала индексатор
 
 
@@ -176,15 +134,11 @@ def rpc(method, params, timeout=60, only=None):
         if dl is not None:
             if dl - time.time() <= 0: raise RuntimeError("request deadline")
             t = min(timeout, dl - time.time())
-        if getattr(_tl, "calls", None) is None and _bo_active(u):      # только поток индексатора: запросы API отказов не копят и не пропускают
-            last = Backoff("endpoint backing off"); continue
         try:
-            r = rpc1(u, method, params, t)
+            return rpc1(u, method, params, t)
         except Exception as e:
-            lim = _limited(e); _bo_note(u, lim); last = Backoff(str(e)) if lim else e
-        else:
-            _bo_note(u, False); return r
-    raise (Backoff if isinstance(last, Backoff) else RuntimeError)("rpc failed: %s" % str(last)[:120])
+            last = e
+    raise RuntimeError("rpc failed: %s" % str(last)[:120])
 
 
 def db():
@@ -692,7 +646,7 @@ def index_loop():
                 try:
                     logs = union_logs(a, b, lps, ag)
                 except Exception as e:
-                    if chunk > 1000 and not isinstance(e, Backoff):         # лимит запросов ничего не говорит о размере окна: не дробим, ждём конца отката
+                    if chunk > 1000:
                         chunk //= 2; print("getLogs failed, chunk ->", chunk, str(e)[:80], flush=True); continue
                     raise
                 payers = {}
@@ -761,7 +715,7 @@ def index_loop():
             now = time.time()
             if now - ok_t >= WAIT_ALERT_S and now - alert_t >= WAIT_ALERT_S:
                 alert_t = now; print("ALERT indexing has not advanced for %d s (endpoints disagree or fewer than %d answer): %s" % (now - ok_t, NEED, str(e)[:120]), flush=True)
-        time.sleep(max(POLL, _bo_wait()))
+        time.sleep(POLL)
 
 
 _bal_cache = {}                 # addr -> (ts, {"usdc","eth"})
