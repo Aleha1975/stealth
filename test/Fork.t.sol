@@ -91,4 +91,66 @@ contract ForkTest is Test {
         assertEq(IERC20Like(USDG).balanceOf(payer), 90e6, "payer debited amount");
         assertEq(IERC20Like(USDG).balanceOf(SUBMITTER), 0);
     }
+
+    // ---- v4: quantum-private scheme (PQ_SCHEME_ID) through the real Announcer, and what it costs on Base ----
+    uint256 constant PQ = 0x4C5051;
+    address constant GAS_ORACLE = 0x420000000000000000000000000000000000000F;   // OP Stack GasPriceOracle (L1 data fee)
+    function _pqBlob(uint256 memoLen) internal pure returns (bytes memory b) {
+        b = new bytes(1121 + memoLen);
+        for (uint256 i; i < b.length; i++) b[i] = bytes1(uint8(uint256(keccak256(abi.encode(i)))));   // incompressible, like a real ciphertext
+        b[0] = 0x02;
+    }
+    function _intrinsic(bytes memory cd) internal pure returns (uint256 g, uint256 nz) {
+        g = 21000; for (uint256 i; i < cd.length; i++) { if (cd[i] == 0) g += 4; else { g += 16; nz++; } }
+    }
+    function test_pq_real_announcer_on_base_and_cost() public {
+        vm.createSelectFork(vm.envString("BASE_RPC"));
+        StealthPay pay = new StealthPay(ANNOUNCER, USDC);
+        address payer = address(0xA11CE);
+        deal(USDC, payer, 100e6);
+        vm.prank(payer); IERC20Like(USDC).approve(address(pay), 100e6);
+        bytes memory v1 = hex"02" hex"1111111111111111111111111111111111111111111111111111111111111111";
+        bytes[4] memory ks = [v1, _pqBlob(0), _pqBlob(144), _pqBlob(272)];
+        string[4] memory names = ["v1 (33 B key)", "pq, no note", "pq, note <=127 B", "pq, note <=255 B"];
+        // warm-up payment so every measured call sees the same warm/cold storage pattern
+        vm.prank(payer); pay.payToken(USDC, 1e6, address(uint160(uint256(keccak256("warm")))), v1, 0x01);
+        for (uint256 i; i < 4; i++) {
+            address stealth = address(uint160(uint256(keccak256(abi.encode("pq fresh", i)))));
+            bytes memory meta = abi.encodePacked(bytes1(0x7f), bytes4(0xa9059cbb), USDC, uint256(2e6));
+            vm.expectEmit(true, true, true, true, ANNOUNCER);
+            emit Announcement(i == 0 ? 1 : PQ, stealth, address(pay), ks[i], meta);
+            vm.prank(payer); uint256 g0 = gasleft();
+            pay.payToken(USDC, 2e6, stealth, ks[i], 0x7f);
+            uint256 exec = g0 - gasleft();
+            assertEq(IERC20Like(USDC).balanceOf(stealth), 2e6);
+            bytes memory cd = abi.encodeCall(StealthPay.payToken, (USDC, 2e6, stealth, ks[i], bytes1(0x7f)));
+            (uint256 intrinsic, ) = _intrinsic(cd);
+            (bool ok, bytes memory r) = GAS_ORACLE.staticcall(abi.encodeWithSignature("getL1Fee(bytes)", cd));
+            uint256 l1 = ok ? abi.decode(r, (uint256)) : 0;
+            console.log(names[i]);
+            console.log("  calldata bytes", cd.length, "execution gas", exec);
+            console.log("  intrinsic gas (21000 + calldata)", intrinsic, "L1 data fee wei (GasPriceOracle.getL1Fee)", l1);
+            console.log("  L2 basefee wei", block.basefee);
+        }
+    }
+    function test_pq_pay_with_authorization_on_robinhood_usdg() public {
+        vm.createSelectFork(vm.envString("RH_RPC"));
+        StealthPay pay = new StealthPay(ANNOUNCER, USDG);
+        address payer = vm.addr(PAYER_PK);
+        address stealth = address(uint160(uint256(keccak256("fresh stealth rh pq"))));
+        deal(USDG, payer, 100e6);
+        bytes memory k = _pqBlob(144); uint256 fee = 0.05e6;
+        bytes32 nonce = pay.paymentNonce(USDG, stealth, k, 0x2a, fee, RELAYER);
+        StealthPay.Authorization memory a;
+        a.from = payer; a.validBefore = block.timestamp + 1 hours;
+        (a.v, a.r, a.s) = vm.sign(PAYER_PK, keccak256(abi.encodePacked("\x19\x01", IUSDG(USDG).DOMAIN_SEPARATOR(), keccak256(abi.encode(RECEIVE_TYPEHASH, a.from, address(pay), uint256(10e6), a.validAfter, a.validBefore, nonce)))));
+        vm.prank(SUBMITTER); vm.expectRevert();                          // relayer strips the encrypted note: signature no longer matches
+        pay.payWithAuthorization(USDG, 10e6, stealth, _pqBlob(0), 0x2a, fee, RELAYER, a);
+        vm.expectEmit(true, true, true, true, ANNOUNCER);
+        emit Announcement(PQ, stealth, address(pay), k, abi.encodePacked(bytes1(0x2a), bytes4(0xa9059cbb), USDG, uint256(10e6 - fee)));
+        vm.prank(SUBMITTER);
+        pay.payWithAuthorization(USDG, 10e6, stealth, k, 0x2a, fee, RELAYER, a);
+        assertEq(IERC20Like(USDG).balanceOf(stealth), 10e6 - fee);
+        assertEq(IERC20Like(USDG).balanceOf(address(pay)), 0);
+    }
 }

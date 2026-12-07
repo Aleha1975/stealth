@@ -26,6 +26,14 @@ pragma solidity 0.8.26;
 ///         pending payToken(stealth = X) could pay X one unit first and make the real payment revert with NotFresh; the
 ///         payer loses nothing but gas and retries with a new one-time address. Base has no public mempool, so this
 ///         needs the sequencer's cooperation; accepted. Same on Robinhood Chain (Arbitrum Orbit, private sequencer).
+///
+///         v4 (quantum-private announcements): besides ERC-5564 scheme 1 (ephemeralPubKey = 33-byte compressed secp256k1
+///         key, unchanged) every pay function also accepts the hybrid scheme PQ_SCHEME_ID, whose ephemeralPubKey is
+///         ephPub(33, 0x02/0x03) || ML-KEM-768 ciphertext(1088) || optional encrypted memo (0 or 17..272 bytes). The scheme
+///         announced is chosen by that length alone, so the ABI and every other check are the same as v3. The contract does
+///         not (cannot cheaply) validate the ciphertext or memo: a wrong one only makes the payment unfindable for the
+///         receiver, exactly like a wrong 33-byte key in scheme 1. Funds stay ECDSA-controlled; only the link between a
+///         payment and its receiver is protected against a future quantum computer.
 interface IAnnouncer {
     function announce(uint256 schemeId, address stealthAddress, bytes memory ephemeralPubKey, bytes memory metadata) external;
 }
@@ -41,6 +49,13 @@ interface IERC3009 {
 
 contract StealthPay {
     uint256 public constant SCHEME_ID = 1;                       // ERC-5564 secp256k1 with view tags
+    /// Hybrid secp256k1 ECDH + ML-KEM-768 (Loophole "pq/v1"). Custom id = ASCII "LPQ" (0x4C5051): ids 1, 2, ... are the
+    /// sequential ones ERC-5564 hands out to standard schemes, so a small id could collide with a future standard that
+    /// other indexers would decode differently.
+    uint256 public constant PQ_SCHEME_ID = 0x4C5051;
+    uint256 private constant PQ_KEY_LEN = 33 + 1088;             // ephPub || ML-KEM-768 ciphertext
+    uint256 private constant PQ_MEMO_MIN = 1 + 16;               // XChaCha20-Poly1305: >= 1 byte + 16-byte tag
+    uint256 private constant PQ_MEMO_MAX = 256 + 16;
     address public constant ETH = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
     bytes4 private constant SEL_TRANSFER = 0xa9059cbb;
     bytes4 private constant SEL_ETH = 0xeeeeeeee;
@@ -77,7 +92,8 @@ contract StealthPay {
     modifier lock() { if (_lock != 0) revert Reentrancy(); _lock = 1; _; _lock = 0; }
 
     /// @notice Pay `amount` of `token` from the caller to `stealthAddress` and announce it.
-    /// @param ephemeralPubKey the payer's one-time public key, 33 bytes compressed, as ERC-5564 scheme 1 requires
+    /// @param ephemeralPubKey the payer's one-time public key, 33 bytes compressed, as ERC-5564 scheme 1 requires; or the
+    ///        PQ_SCHEME_ID blob ephPub(33) || ML-KEM-768 ciphertext(1088) || encrypted memo (0 or 17..272 bytes)
     /// @param viewTag the first byte of the hashed shared secret: lets the receiver skip 255 of 256 announcements
     function payToken(address token, uint256 amount, address stealthAddress, bytes calldata ephemeralPubKey, bytes1 viewTag) external lock {
         if (amount == 0) revert ZeroAmount();
@@ -86,7 +102,7 @@ contract StealthPay {
         if (token != TOKEN) revert UnsupportedToken(token);
         _fresh(stealthAddress, ephemeralPubKey);
         _pull(token, stealthAddress, amount);
-        ANNOUNCER.announce(SCHEME_ID, stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_TRANSFER, token, amount));
+        ANNOUNCER.announce(_scheme(ephemeralPubKey), stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_TRANSFER, token, amount));
         emit Paid(stealthAddress, token, amount);
     }
 
@@ -124,7 +140,7 @@ contract StealthPay {
         _fresh(stealthAddress, ephemeralPubKey);
         (bool ok, ) = stealthAddress.call{value: msg.value}("");
         if (!ok) revert EthFailed();
-        ANNOUNCER.announce(SCHEME_ID, stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_ETH, ETH, msg.value));
+        ANNOUNCER.announce(_scheme(ephemeralPubKey), stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_ETH, ETH, msg.value));
         emit Paid(stealthAddress, ETH, msg.value);
     }
 
@@ -137,7 +153,7 @@ contract StealthPay {
     /// @dev Residual notes (audit v3): I-1/I-3/I-4 remain documented residuals (see the header); I-2 transient lock is intentionally unchanged.
     function _deliver(address token, address stealthAddress, bytes calldata ephemeralPubKey, bytes1 viewTag, uint256 net) private {
         _send(token, stealthAddress, net);
-        ANNOUNCER.announce(SCHEME_ID, stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_TRANSFER, token, net));
+        ANNOUNCER.announce(_scheme(ephemeralPubKey), stealthAddress, ephemeralPubKey, abi.encodePacked(viewTag, SEL_TRANSFER, token, net));
         emit Paid(stealthAddress, token, net);
     }
 
@@ -159,7 +175,15 @@ contract StealthPay {
 
     function _fresh(address stealthAddress, bytes calldata ephemeralPubKey) private {
         if (uint160(stealthAddress) < 0x10000 || stealthAddress == address(this) || stealthAddress.code.length != 0 || used[stealthAddress]) revert NotFresh(stealthAddress);
-        if (ephemeralPubKey.length != 33 || (ephemeralPubKey[0] != 0x02 && ephemeralPubKey[0] != 0x03)) revert BadKey();
+        uint256 n = ephemeralPubKey.length;
+        // scheme 1: exactly 33 bytes. PQ: 1121 bytes (no memo) or 1121 + 17..272 (memo). Both start with a compressed key prefix.
+        if (n != 33 && (n < PQ_KEY_LEN || n > PQ_KEY_LEN + PQ_MEMO_MAX || (n != PQ_KEY_LEN && n < PQ_KEY_LEN + PQ_MEMO_MIN))) revert BadKey();
+        if (ephemeralPubKey[0] != 0x02 && ephemeralPubKey[0] != 0x03) revert BadKey();
         used[stealthAddress] = true;
+    }
+
+    /// @dev Scheme announced for an ephemeralPubKey that passed _fresh: 33 bytes = scheme 1, anything else = PQ.
+    function _scheme(bytes calldata ephemeralPubKey) private pure returns (uint256) {
+        return ephemeralPubKey.length == 33 ? SCHEME_ID : PQ_SCHEME_ID;
     }
 }

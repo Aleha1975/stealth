@@ -4,7 +4,7 @@ pragma solidity 0.8.26;
 import {Script, console} from "forge-std/Script.sol";
 import {StealthPay} from "../src/StealthPay.sol";
 
-/// @notice Deploys StealthPay v3 (constructor: announcer, token).
+/// @notice Deploys StealthPay v4 (constructor: announcer, token): v3 + the quantum-private scheme PQ_SCHEME_ID (0x4C5051).
 /// Env (all required unless noted):
 ///   ANNOUNCER        ERC-5564 announcer (0x55649E01B5Df198D18D95b5cc5051630cfD45564 on Base and Robinhood Chain)
 ///   TOKEN            the one token of this deployment (USDC on Base, USDG on Robinhood Chain)
@@ -25,6 +25,7 @@ contract DeployStealthPay is Script {
         pay = new StealthPay(announcer, token);
         vm.stopBroadcast();
         require(address(pay.ANNOUNCER()) == announcer && pay.TOKEN() == token, "DeployStealthPay: constructor mismatch");
+        require(pay.SCHEME_ID() == 1 && pay.PQ_SCHEME_ID() == 0x4C5051, "DeployStealthPay: not v4");
         console.log("chainid", block.chainid);
         console.log("StealthPay deployed at", address(pay));
         console.log("announcer", announcer);
