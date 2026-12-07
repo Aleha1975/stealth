@@ -52,7 +52,11 @@ const payAbi = parseAbi([
   "function paymentNonce(address token, address stealthAddress, bytes ephemeralPubKey, bytes1 viewTag, uint256 fee, address feeRecipient) view returns (bytes32)",
   "function used(address) view returns (bool)",
 ]);
-const STEALTHPAY = /^0x[0-9a-fA-F]{40}$/.test((E.STEALTHPAY || "").trim()) ? getAddress(E.STEALTHPAY.trim()) : null;   // StealthPay этой цепи; нет -> /relay/pay выключен
+// STEALTHPAY=<v4>,<v3> (общий env с индексатором): платежи идут только через первый (текущий) контракт; прежние нужны только для замены зависшей tx, подписанной до переключения
+const SP_LIST = (E.STEALTHPAY || "").split(",").map(a => a.trim()).filter(Boolean);
+if (SP_LIST.length > 1 && !SP_LIST.every(a => /^0x[0-9a-fA-F]{40}$/.test(a))) { console.error("STEALTHPAY: a comma list must hold only 0x addresses"); process.exit(1); }
+const STEALTHPAY = /^0x[0-9a-fA-F]{40}$/.test(SP_LIST[0] || "") ? getAddress(SP_LIST[0]) : null;   // StealthPay этой цепи; нет -> /relay/pay выключен
+const SP_ALL = STEALTHPAY ? SP_LIST.map(a => getAddress(a)) : [];
 const PAY_FEE_MIN = BigInt(E.STEALTH_RELAY_PAY_FEE_MIN || "0");                                  // минимальная комиссия за газ в платеже
 const PAY_FEE_BPS = Number(E.STEALTH_RELAY_PAY_FEE_BPS || 0);                                      // 0 = off (the fixed fee only); else fee >= this share of the payment, in basis points (rounded up), never below the minimum
 if (!Number.isInteger(PAY_FEE_BPS) || PAY_FEE_BPS < 0 || PAY_FEE_BPS > 100) { console.error("STEALTH_RELAY_PAY_FEE_BPS must be an integer 0..100"); process.exit(1); }
@@ -191,7 +195,7 @@ const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 // reserve, and the daily counter it was charged to ([map name, key]). Validated on load; never trusted beyond these shapes.
 // audit 1164 M-1: the exact call the relayer signed ({to, data, gas}; value is always 0, the nonce is the record's), persisted with the unsure record so a replacement is rebuilt from OUR bytes and never from
 // what an RPC node says the stuck transaction contained. Validated on load: a target other than TOKEN / STEALTHPAY, non-hex data or a bad gas is dropped (null = record of an older version: it is only watched).
-const recTx = (t) => t && typeof t === "object" && typeof t.to === "string" && isAddress(t.to) && [TOKEN, STEALTHPAY].includes(getAddress(t.to)) && typeof t.data === "string" && /^0x([0-9a-fA-F]{2}){4,4096}$/.test(t.data)
+const recTx = (t) => t && typeof t === "object" && typeof t.to === "string" && isAddress(t.to) && [TOKEN, ...SP_ALL].includes(getAddress(t.to)) && typeof t.data === "string" && /^0x([0-9a-fA-F]{2}){4,4096}$/.test(t.data)
   && typeof t.gas === "string" && /^\d{1,9}$/.test(t.gas) && BigInt(t.gas) > 0n ? { to: getAddress(t.to), data: t.data, gas: t.gas } : null;
 const recMeta = (v) => ({ tx: recTx(v.tx), rsv: typeof v.rsv === "string" && /^\d{1,40}$/.test(v.rsv) ? v.rsv : null, d: Number.isInteger(v.d) ? v.d : null,
   chg: Array.isArray(v.chg) && ["perFrom", "perPayer"].includes(v.chg[0]) && typeof v.chg[1] === "string" && v.chg[1].length <= 64 ? [v.chg[0], v.chg[1]] : null });
@@ -554,7 +558,7 @@ async function replaceStuck(w, hash) {
   if (extra > 0n && st.gas + extra > GAS_BUDGET_WEI_PER_DAY) { alertOnce("stuck transaction not replaced: gas budget, send", w.tag, hash); return null; }
   log("stuck", w.tag, hash, "nonce", nonce, "-> replacing at max fee", price.toString());
   const rtx = { chainId: CC.id, nonce, gas, to: getAddress(pl.to), value: 0n, data: pl.data, ...(fees.maxFeePerGas ? { type: "eip1559", ...fees } : { type: "legacy", ...fees }) };
-  if (![TOKEN, STEALTHPAY].includes(rtx.to) || rtx.value !== 0n || rtx.nonce !== nonce || (w.ukey && unsure.get(w.ukey) && unsure.get(w.ukey).nonce !== nonce)) throw new Error("replacement failed its own checks, not signed");
+  if (![TOKEN, ...SP_ALL].includes(rtx.to) || rtx.value !== 0n || rtx.nonce !== nonce || (w.ukey && unsure.get(w.ukey) && unsure.get(w.ukey).nonce !== nonce)) throw new Error("replacement failed its own checks, not signed");
   const rser = await account.signTransaction(rtx), h2 = keccak256(rser);
   const x = w.ukey && unsure.get(w.ukey), keep = { reserve: w.reserve, d0: w.d0 };
   if (extra > 0n) { if (rolled) { w.d0 = st.day; w.reserve = 0n; } st.gas += extra; w.reserve = (w.reserve ?? 0n) + extra; }   // synchronous with the budget check above (no await in between)
@@ -801,6 +805,11 @@ export async function relay(b, ip, ctx = {}) {
 
 // ---- платёж одной подписью: payWithAuthorization на StealthPay (газ платит релеер, комиссия fee идёт релееру из суммы платежа)
 const HEX1 = /^0x[0-9a-fA-F]{2}$/, EPH = /^0x0[23][0-9a-fA-F]{64}$/;
+// StealthPay v4: эфемерный ключ схемы 1 (33 байта) ИЛИ блоб PQ = ephPub(33) || шифртекст ML-KEM-768 (1088) || заметка (0 или 17..272 байт).
+// Правило длины то же, что в StealthPay._fresh; подпись плательщика (paymentNonce) покрывает весь блоб, так что релеер не может его подменить.
+// Контракт v3 блоб отвергает (BadKey) ещё на eth_call/estimate, до газа.
+const PQ_KEY_LEN = 33 + 1088;
+export const validEph = h => { if (EPH.test(h)) return true; if (!/^0x0[23](?:[0-9a-fA-F]{2})+$/.test(h)) return false; const n = (h.length - 2) / 2; return n === PQ_KEY_LEN || (n >= PQ_KEY_LEN + 17 && n <= PQ_KEY_LEN + 272); };
 const TRANSFER_TYPES = { TransferWithAuthorization: [{ name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" }] };
 const RECEIVE_TYPES = { ReceiveWithAuthorization: [{ name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" }] };
 export const localPaymentNonce = (token, stealth, eph, tag, fee, feeTo) => keccak256(encodeAbiParameters(
@@ -810,7 +819,7 @@ export const STEALTH_USED_MSG = "stealth address already used: it was paid or bl
 export async function relayPay(b, ip, ctx = {}) {
   if (!STEALTHPAY) throw new Error("payments are not enabled on this chain");
   if (!b || !b.auth || !isAddress(b.token || "") || !isAddress(b.stealth || "") || !isAddress(b.auth.from || "") || !isAddress(b.feeRecipient || "")) throw new Error("bad request");
-  if (!EPH.test(b.eph || "") || !HEX1.test(b.viewTag || "")) throw new Error("bad ephemeral key or view tag");
+  if (!validEph(b.eph || "") || !HEX1.test(b.viewTag || "")) throw new Error("bad ephemeral key or view tag");
   if (!HEX32.test(b.auth.r) || !HEX32.test(b.auth.s) || ![27, 28].includes(Number(b.auth.v))) throw new Error("bad signature fields");
   if (!isLowS(b.auth.s)) throw new Error("bad signature (high s)");           // audit 1102 L-3
   ip = safeIp(ipKey(ip));                                              // audit 1087 M-1: IPv6 -> its /64

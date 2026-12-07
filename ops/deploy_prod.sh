@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy web/ to the PROD path (/var/www/stealth-zec/, no --delete: lab/ stays) with cache-busting: every relative .js/.css reference gets ?v=<commit>, so a normal reload always picks up a new deploy.
-# The blueprint page, selftest and test vectors stay on the lab only. Usage: ops/deploy_prod.sh [user@host] [remote dir]
+# The blueprint page, selftest and test vectors (erc5564_vectors.json, pq_vectors.json) stay on the lab only. Usage: ops/deploy_prod.sh [user@host] [remote dir]
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; HOST="${1:-root@46.224.154.72}"; DEST="${2:-/var/www/stealth-zec/}"
 # audit 1181 I-3: a dirty web/ (modified, STAGED or untracked files: `git diff --quiet` sees neither of the last two) is refused; FORCE_DIRTY=1 deploys it anyway under a "-<time>" version
@@ -28,7 +28,7 @@ unlisted() { # extra find args: files of the current dir (webzjs/ pruned) that S
 ( cd "$SRC/vendor/webzjs" && sumcheck && [ -z "$(unlisted ! -name README.md)" ] ) || { echo "web/vendor/webzjs does not match SHA256SUMS (or holds an unlisted file): refusing to deploy"; exit 1; }
 # same gate for the other vendored code that handles keys (noble.js, bip39 wordlist, zec-hash.js; audit 1179 F7): manifest in web/vendor/SHA256SUMS, paths relative to web/vendor
 ( cd "$SRC/vendor" && sumcheck && [ -z "$(unlisted)" ] ) || { echo "web/vendor does not match SHA256SUMS (or holds an unlisted file): refusing to deploy"; exit 1; }
-rsync -a --exclude vendor/webzjs --exclude .DS_Store --exclude blueprint --exclude selftest.html --exclude selftest.js --exclude erc5564_vectors.json "$SRC/" "$OUT/"
+rsync -a --exclude vendor/webzjs --exclude .DS_Store --exclude blueprint --exclude selftest.html --exclude selftest.js --exclude erc5564_vectors.json --exclude pq_vectors.json "$SRC/" "$OUT/"
 # audit 1184 F1: the production build ships with the service fee OFF (empty appFeeRecipient) unless PROD_FEE_ON=1; the lab (and the repo) keep the value of the repo. The resulting state is always printed.
 grep -q 'appFeeRecipient: "[a-z0-9._-]*" }' "$OUT/chains.js" || { echo "cannot find the appFeeRecipient line in chains.js"; exit 1; }
 if [ "${PROD_FEE_ON:-0}" != 1 ]; then

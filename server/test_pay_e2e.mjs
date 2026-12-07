@@ -7,6 +7,8 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { paymentNonce, receiveDigest, receiveTypedData, splitSig } from "../web/pay-auth.js";
 import { deriveForPayment, metaAddress, parseMeta, checkAnnouncement, secpUtils, hex, unhex, signDigest } from "../web/stealth-crypto.js";
 import { CHAINS } from "../web/chains.js";
+import { kemKeysFromRS, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAnnouncementPQ, PQ_SCHEME_ID } from "../web/stealth-pq.js";
+import crypto from "crypto";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APORT = 8745, RPORT = 3984, RPC = "http://127.0.0.1:" + APORT, RELAY = "http://127.0.0.1:" + RPORT;
 const TOKEN = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", HOLDER = "0x0000000000000000000000000000000000000001";
@@ -35,7 +37,7 @@ try {
   const rk = generatePrivateKey(), relayerAddr = privateKeyToAccount(rk).address;
   await rpc("anvil_setBalance", [relayerAddr, toHex(10n ** 18n)]);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stealth-pay-"));
-  const rp = spawn("node", [path.join(HERE, "relayer.mjs")], { env: { ...process.env, STEALTH_CHAIN: "rh", STEALTH_RPC: RPC, STEALTHPAY: SP, RELAYER_KEY: rk, STEALTH_RELAY_PORT: String(RPORT),
+  const rp = spawn("node", [path.join(HERE, "relayer.mjs")], { env: { ...process.env, STEALTH_CHAIN: "rh", STEALTH_RPC: RPC, STEALTHPAY: SP + ",0x" + "77".repeat(20), RELAYER_KEY: rk, STEALTH_RELAY_PORT: String(RPORT),   // v4,v3 list as in prod env
     STEALTH_RELAY_STATE: path.join(tmp, "st.json"), STEALTH_RELAY_LOG: path.join(tmp, "r.log"), STEALTH_RELAY_PAY_FEE: String(FEE), STEALTH_RELAY_PAY_FEE_MIN: String(FEE), STEALTH_RELAY_GAS_BUDGET_WEI: "1000000000000000000" }, stdio: ["ignore", "pipe", "inherit"] });
   procs.push(rp); await new Promise(r => rp.stdout.on("data", d => { if (String(d).includes("stealth relayer")) r(); }));
   const stats = await (await fetch(RELAY + "/stealth-api/relay/stats")).json();
@@ -101,8 +103,37 @@ try {
   ok("receiver finds it with the viewing key", !!hit && hit.stealth.toLowerCase() === d.stealth.toLowerCase());
 
   // replay
-  const r2 = await post(body(), "9.9.9.10"); ok("second submit of same payload refused", r2.status === 400, r2.error);
+  const r2 = await post(body(), "9.9.9.10"); ok("second submit of same payload: refused, or answered with the SAME tx (relayer is idempotent on a known authorization)", r2.status === 400 || (r2.status === 200 && r2.hash === r1.hash), JSON.stringify(r2));
   ok("replay moved nothing", (await bal(d.stealth)) === AMOUNT - FEE && (await relayerNonce()) === n0 + 1);
+  // ---- quantum-private (StealthPay v4, scheme 0x4C5051): gasless payment with an encrypted note through the real relayer, then payToken
+  const pqKeys = { ...keys, ...kemKeysFromRS(crypto.randomBytes(64)) };
+  const dq = deriveForPaymentPQ(parseAnyMeta(metaAddressV2(pqKeys, "rh")), { memo: "invoice 42 - thanks" });
+  const qNonce = paymentNonce(argsFor({ stealth: dq.stealth, eph: dq.eph, viewTag: dq.viewTag }));
+  const qOnchain = await pub.readContract({ address: SP, abi: parseAbi(["function paymentNonce(address,address,bytes,bytes1,uint256,address) view returns (bytes32)"]), functionName: "paymentNonce", args: [TOKEN, dq.stealth, dq.eph, dq.viewTag, FEE, relayerAddr] });
+  ok("PQ: JS paymentNonce == contract paymentNonce (whole blob)", qNonce === qOnchain);
+  const qtd = JSON.parse(receiveTypedData({ ...tdArgs, nonce: qNonce }));
+  const qSig = splitSig(await payer.signTypedData({ domain: { ...qtd.domain, chainId: 4663 }, types: { ReceiveWithAuthorization: qtd.types.ReceiveWithAuthorization }, primaryType: "ReceiveWithAuthorization", message: { ...qtd.message, value: AMOUNT, validAfter: 0n, validBefore: BigInt(validBefore) } }));
+  const qBody = (o = {}) => body({ stealth: dq.stealth, eph: dq.eph, viewTag: dq.viewTag, ...o }, { v: qSig.v, r: qSig.r, s: qSig.s });
+  const qStrip = await post(qBody({ eph: dq.eph.slice(0, 2 + 2 * 1121) }), "9.9.9.20");
+  ok("PQ: relayer refuses a blob with the note stripped (signature no longer matches)", qStrip.status === 400, qStrip.error);
+  const qBad = await post(qBody({ eph: dq.eph.slice(0, 2 + 2 * (1121 + 16)) }), "9.9.9.21");   // note = bare AEAD tag: invalid length
+  ok("PQ: relayer refuses a blob of invalid length", qBad.status === 400 && /ephemeral/.test(qBad.error || ""), qBad.error);
+  const rq = await post(qBody(), "9.9.9.22");
+  ok("PQ: gasless submit accepted", rq.status === 200 && /^0x[0-9a-f]{64}$/.test(rq.hash || ""), rq.hash || rq.error);
+  const rcq = await pub.waitForTransactionReceipt({ hash: rq.hash });
+  const evq = parseEventLogs({ abi: parseAbi(["event Announcement(uint256 indexed schemeId, address indexed stealthAddress, address indexed caller, bytes ephemeralPubKey, bytes metadata)"]), logs: rcq.logs })[0]?.args;
+  ok("PQ: announced with scheme 0x4C5051 and the full blob", rcq.status === "success" && evq && evq.schemeId === BigInt(PQ_SCHEME_ID) && evq.ephemeralPubKey.toLowerCase() === dq.eph.toLowerCase() && evq.stealthAddress === dq.stealth);
+  ok("PQ: stealth got amount - fee", (await bal(dq.stealth)) === AMOUNT - FEE);
+  const hq = checkAnnouncementPQ(pqKeys, evq.ephemeralPubKey, evq.metadata.slice(0, 4));
+  ok("PQ: receiver finds it and reads the note", !!hq && hq.stealth === dq.stealth && hq.memo === "invoice 42 - thanks");
+  ok("PQ: classic keys alone (no ML-KEM key) cannot find it", checkAnnouncement(keys, evq.ephemeralPubKey, evq.metadata.slice(0, 4)) === null && checkAnnouncementPQ({ ...keys, ...kemKeysFromRS(crypto.randomBytes(64)) }, evq.ephemeralPubKey, null)?.stealth !== dq.stealth);
+  ok("PQ gas (gasless, note): gasUsed " + rcq.gasUsed + " vs v1 " + rc.gasUsed, rcq.gasUsed > rc.gasUsed);
+  // spam: a PQ announcement straight to the Announcer from someone else must be ignored by the indexer (only our StealthPay may emit PQ)
+  const SPAM = "0x00000000000000000000000000000000000Bad01", spamStealth = "0x00000000000000000000000000000000000a0bad";
+  await rpc("anvil_setBalance", [SPAM, toHex(10n ** 18n)]); await rpc("anvil_impersonateAccount", [SPAM]);
+  const spamData = (await import("viem")).encodeFunctionData({ abi: parseAbi(["function announce(uint256,address,bytes,bytes)"]), functionName: "announce", args: [BigInt(PQ_SCHEME_ID), spamStealth, dq.eph, "0x11a9059cbb" + TOKEN.slice(2) + (5_000_000n).toString(16).padStart(64, "0")] });
+  await pub.waitForTransactionReceipt({ hash: await rpc("eth_sendTransaction", [{ from: SPAM, to: "0x55649E01B5Df198D18D95b5cc5051630cfD45564", data: spamData }]) });
+
   // ---- indexer: payer of a gasless payment must be the SIGNER, not the relayer (tx.from); payToken -> the caller
   const d2 = deriveForPayment(parseMeta(metaAddress(keys, "rh")));
   await rpc("anvil_setBalance", [payer.address, toHex(10n ** 18n)]);
@@ -110,22 +141,31 @@ try {
   await pub.waitForTransactionReceipt({ hash: await payerW.writeContract({ address: TOKEN, abi: parseAbi(["function approve(address,uint256) returns (bool)"]), functionName: "approve", args: [SP, 1_000_000n] }) });
   const rc2 = await pub.waitForTransactionReceipt({ hash: await payerW.writeContract({ address: SP, abi: art.abi, functionName: "payToken", args: [TOKEN, 1_000_000n, d2.stealth, d2.ephPub, d2.viewTag] }) });
   ok("payToken mined", rc2.status === "success");
+  const dq2 = deriveForPaymentPQ(parseAnyMeta(metaAddressV2(pqKeys, "rh")));
+  await pub.waitForTransactionReceipt({ hash: await rpc("eth_sendTransaction", [{ from: HOLDER, to: TOKEN, data: "0xa9059cbb" + payer.address.slice(2).toLowerCase().padStart(64, "0") + (1_000_000n).toString(16).padStart(64, "0") }]) });
+  await pub.waitForTransactionReceipt({ hash: await payerW.writeContract({ address: TOKEN, abi: parseAbi(["function approve(address,uint256) returns (bool)"]), functionName: "approve", args: [SP, 1_000_000n] }) });
+  const rcq2 = await pub.waitForTransactionReceipt({ hash: await payerW.writeContract({ address: SP, abi: art.abi, functionName: "payToken", args: [TOKEN, 1_000_000n, dq2.stealth, dq2.eph, dq2.viewTag] }) });
+  ok("PQ payToken mined (gasUsed " + rcq2.gasUsed + " vs v1 " + rc2.gasUsed + ")", rcq2.status === "success");
   await rpc("anvil_mine", ["0x8"]);
   const IPORT = 3985, IDB = path.join(tmp, "i.db");
-  const iEnv = { ...process.env, STEALTH_CHAIN: "rh", STEALTH_KNOWN_SAFE: "0", STEALTH_RPC: RPC, STEALTH_DB: IDB, STEALTH_PORT: String(IPORT), STEALTHPAY: SP.toLowerCase(), STEALTH_CONFIRMATIONS: "2", STEALTH_START_BLOCK: String(Number(rc.blockNumber) - 2) };
+  const iEnv = { ...process.env, STEALTH_CHAIN: "rh", STEALTH_KNOWN_SAFE: "0", STEALTH_RPC: RPC, STEALTH_DB: IDB, STEALTH_PORT: String(IPORT), STEALTHPAY: SP.toLowerCase() + ",0x" + "77".repeat(20), STEALTH_CONFIRMATIONS: "2", STEALTH_START_BLOCK: String(Number(rc.blockNumber) - 2) };
   const ip = spawn("python3", ["-B", path.join(HERE, "stealth_indexer.py")], { env: iEnv, stdio: "ignore" }); procs.push(ip);
   const J = async u => (await fetch("http://127.0.0.1:" + IPORT + u)).json();
-  let rows = []; for (let i = 0; i < 60; i++) { try { rows = (await J("/stealth-api/announcements?since=0&limit=50")).rows; } catch {} if (rows.length >= 2) break; await sleep(500); }
+  let rows = []; for (let i = 0; i < 60; i++) { try { rows = (await J("/stealth-api/announcements?since=0&limit=50")).rows; } catch {} if (rows.length >= 4) break; await sleep(500); }
   const rowOf = st => rows.find(x => x.stealth.toLowerCase() === st.toLowerCase());
   ok("indexer: gasless payment payer == signer (not relayer)", rowOf(d.stealth)?.payer === payer.address.toLowerCase() && rowOf(d.stealth)?.payer !== relayerAddr.toLowerCase(), String(rowOf(d.stealth)?.payer));
   ok("indexer: payToken payer == caller", rowOf(d2.stealth)?.payer === payer.address.toLowerCase(), String(rowOf(d2.stealth)?.payer));
+  ok("indexer: PQ rows stored with scheme and full blob, payer == signer", rowOf(dq.stealth)?.scheme === PQ_SCHEME_ID && rowOf(dq.stealth)?.eph === dq.eph.toLowerCase() && rowOf(dq.stealth)?.payer === payer.address.toLowerCase() && rowOf(dq2.stealth)?.eph === dq2.eph.toLowerCase());
+  ok("indexer: PQ spam from another caller ignored", !rowOf(spamStealth) && rows.length === 4, "rows " + rows.length);
+  ok("indexer: receiver scan of API rows finds both PQ payments + memo", rows.map(r => r.eph.length > 68 ? checkAnnouncementPQ(pqKeys, r.eph, r.meta.slice(0, 4)) : null).filter(h => h && (h.stealth === dq.stealth || h.stealth === dq2.stealth)).length === 2);
+  const kq = await J("/stealth-api/known?addr=" + dq.stealth); ok("indexer: /known true for a PQ payment (relayer withdraw allowed)", kq.known === true);
   // --refill-payers: corrupt the stored payer to the relayer (old behaviour), recompute, check
   ip.kill(); await sleep(800);
   const py = (code) => spawnSync("python3", ["-I", "-c", code], { encoding: "utf8" });
   py("import sqlite3;c=sqlite3.connect(%j);c.execute(\"UPDATE ann SET payer=?\",(%j,));c.commit()".replace("%j", JSON.stringify(IDB)).replace("%j", JSON.stringify(relayerAddr.toLowerCase())));
   const rf = spawnSync("python3", ["-B", path.join(HERE, "stealth_indexer.py"), "--refill-payers"], { env: iEnv, encoding: "utf8" });
   const got = py("import sqlite3;print(','.join(r[0] for r in sqlite3.connect(%j).execute('SELECT payer FROM ann ORDER BY id')))".replace("%j", JSON.stringify(IDB))).stdout.trim();
-  ok("--refill-payers recomputes existing rows", rf.status === 0 && got === payer.address.toLowerCase() + "," + payer.address.toLowerCase(), rf.stdout.trim() + " | " + got);
+  ok("--refill-payers recomputes existing rows", rf.status === 0 && got === Array(4).fill(payer.address.toLowerCase()).join(","), rf.stdout.trim() + " | " + got);
   console.log(fails ? "RESULT FAIL " + fails : "RESULT PASS");
   done(fails ? 1 : 0);
 } catch (e) { console.log("ERROR", e && e.stack || e); done(2); }

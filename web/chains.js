@@ -1,6 +1,9 @@
 /* Per-chain configuration. The ONLY place chain-specific values live (ids, token, explorer, contracts).
    Selection: ?chain=rh in the URL, else the chain named in a st:<chain>: link (?to=), else DEFAULT_CHAIN.
-   Meta-address prefix is st:<key>: . */
+   Meta-address prefix is st:<key>: (v1) or st2:<key>: (v2, with the post-quantum ML-KEM key, web/stealth-pq.js).
+   pq: true only once `stealthPay` points at a StealthPay v4 (accepts the PQ_SCHEME_ID blob). While false, a v2 link is paid
+   with the classic scheme 1 (its spend/view keys are the same), with a note to the payer; v2 links are still shown.
+   Turning a chain on = set its stealthPay to the v4 address AND pq: true here, and STEALTHPAY=<v4>,<old> in its server env. */
 export const DEFAULT_CHAIN = "rh";
 export const CHAINS = {
   base: {
@@ -8,7 +11,8 @@ export const CHAINS = {
     native: { symbol: "ETH", name: "Ether", decimals: 18 },
     token: { symbol: "USDC", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6, domainName: "USD Coin", domainVersion: "2" },
     explorer: "https://basescan.org", explorerName: "Basescan",
-    stealthPay: "0xC07f54984AbDa1EF76DaB6F602270B76a04E916d",   // v3, Base block 53408013, Sourcify exact match. v2 0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76: its payments are still scanned and withdrawn (neither depends on this address)
+    stealthPay: "0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf",   // v4 (quantum-private scheme 0x4C5051 = 5001297), Base block 67193026, Sourcify exact match. v3 0xC07f54984AbDa1EF76DaB6F602270B76a04E916d (block 53408013) and v2 0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76: their payments are still scanned and withdrawn (neither depends on this address)
+    pq: true,                                            // StealthPay v4: v2 links are paid quantum-private
     rpc: "https://mainnet.base.org",
     block_ms: 2000,                                      // block time in ms (the measured value of server/chains.json): zec-hop.js treats an RPC tip more than 60 s of blocks behind the indexer head as lagging (audit 1182 L-3)
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"],   // read fail-over order (zec-hop.js rpcCall); rpc stays the primary for everything else
@@ -22,6 +26,7 @@ export const CHAINS = {
     token: { symbol: "USDG", address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", decimals: 6, domainName: "Global Dollar", domainVersion: "1" },
     explorer: "https://robinhoodchain.blockscout.com", explorerName: "Blockscout",
     stealthPay: "0x6f488f9036519b9eb0f3db98b76c2c1b02b08ac7",   // v3, deployed 2026-10-29, Sourcify exact match
+    pq: false,                                           // set true together with stealthPay = the v4 address (v3 refuses the PQ blob)
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     block_ms: 104,                                       // measured (server/chains.json), see base
     rpcs: ["https://rpc.mainnet.chain.robinhood.com"],
@@ -46,9 +51,9 @@ export function appFeesOf(cfg = privateFee, route) {
 }
 /** The one short line that names the fee, for a bps value (20 -> "Loophole fee 0.2%"). */
 export const feeLine = bps => "Loophole fee " + bps / 100 + "%";
-/** Chain a meta-address was made for (st:<key>:0x...), or null if it has no prefix / unknown prefix. */
+/** Chain a meta-address was made for (st:<key>:0x... or st2:<key>:...), or null if it has no prefix / unknown prefix. */
 export function chainOfMeta(s) {
-  const m = String(s).trim().match(/^st:([a-z0-9]+):/);
+  const m = String(s).trim().match(/^st2?:([a-z0-9]+):/);
   return m && CHAINS[m[1]] ? CHAINS[m[1]] : null;
 }
 export function pickChain(search = (typeof location !== "undefined" ? location.search : "")) {

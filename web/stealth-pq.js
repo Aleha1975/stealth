@@ -38,10 +38,13 @@ export function kemKeysFromRS(rs) {
   const { publicKey, secretKey } = ml_kem768.keygen(seed);
   return { kemPub: publicKey, kemSecret: secretKey };
 }
-/** keysFromSignature (all its checks) + the ML-KEM-768 keypair from the same signature. */
+/** keysFromSignature (all its checks) + the ML-KEM-768 keypair from the same signature. The KEM seed is the CANONICAL (low-s) r||s,
+ *  exactly what keysFromSignature derives the secp256k1 keys from, so a wallet that signs high-s gets the same v2 link as one that signs low-s.
+ *  keys.legacy (raw high-s keys, scan/withdraw of old scheme-1 payments only) gets no KEM key: it is never put in a meta-address. */
 export function pqKeysFromSignature(sigHex, account) {
   const k = keysFromSignature(sigHex, account);
-  return { ...k, ...kemKeysFromRS(unhex(sigHex).slice(0, 64)) };
+  const s0 = secp.Signature.fromCompact(unhex(sigHex).slice(0, 64));
+  return { ...k, ...kemKeysFromRS((s0.hasHighS() ? s0.normalizeS() : s0).toCompactRawBytes()) };
 }
 
 // ---- meta-address v2: st2:<chain>:<base64url(spendPub33 || viewPub33 || kemPub1184)>

@@ -17,7 +17,7 @@ NGX="${STEALTH_NGINX_DIR:-/etc/nginx}"; NGX_CACHE="${STEALTH_NGINX_CACHE:-/var/c
 VHOST=$NGX/sites-enabled/app-deepyield; RH_SNIP=$NGX/snippets/stealth-rh.conf
 NEW_UNITS="stealth-indexer-base.service stealth-relayer-base.service"
 OLD_UNITS="stealth-indexer.service stealth-relayer.service stealth-indexer-rh.service stealth-relayer-rh.service stealth-watch.service stealth-watch.timer stealth-sanctions.service stealth-sanctions.timer"
-SP3=0xC07f54984AbDa1EF76DaB6F602270B76a04E916d; SP2=0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76
+SP4=0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf; SP3=0xC07f54984AbDa1EF76DaB6F602270B76a04E916d; SP2=0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76
 IDX_PORT=3893; REL_PORT=3894
 TS="$(date -u +%Y%m%d-%H%M%S)"; BK="${STEALTH_BACKUP_DIR:-/var/backups/stealth-base}/$TS"
 say() { printf '%s %s\n' "$([ $APPLY = 1 ] && echo '[do] ' || echo '[dry]')" "$*"; }
@@ -81,8 +81,8 @@ if [ -f $ENVF ]; then
   grep -q '<' $ENVF && { echo "[warn] $ENVF still contains <placeholders>"; ENV_OK=0; }
   grep -Eq '^STEALTH_CHAIN=base$' $ENVF || { echo "[warn] STEALTH_CHAIN=base missing"; ENV_OK=0; }
   grep -Eq '^STEALTH_ENV_ONLY=1$' $ENVF || { echo "[warn] STEALTH_ENV_ONLY=1 missing"; ENV_OK=0; }
-  grep -Eiq "^STEALTHPAY=0x[0-9a-fA-F]{40}\$" $ENVF || die "STEALTHPAY missing/not an address in $ENVF (audit 1158 F-2: the indexer refuses to start without it)"   # die even in a dry run
-  grep -Eiq "^STEALTHPAY=$SP3\$" $ENVF || { echo "[warn] STEALTHPAY is not the v3 address $SP3"; ENV_OK=0; }
+  grep -Eiq "^STEALTHPAY=0x[0-9a-fA-F]{40}(,0x[0-9a-fA-F]{40})*\$" $ENVF || die "STEALTHPAY missing/not an address in $ENVF (audit 1158 F-2: the indexer refuses to start without it)"   # die even in a dry run
+  grep -Eiq "^STEALTHPAY=$SP4,$SP3\$" $ENVF || { echo "[warn] STEALTHPAY is not \"v4,v3\" ($SP4,$SP3)"; ENV_OK=0; }
   grep -Eiq "^STEALTHPAY_LEGACY=.*$SP2" $ENVF || { echo "[warn] STEALTHPAY_LEGACY does not list v2 $SP2 (v2 payments would not be withdrawable)"; ENV_OK=0; }
   grep -Eq "^STEALTH_PORT=$IDX_PORT\$" $ENVF && grep -Eq "^STEALTH_RELAY_PORT=$REL_PORT\$" $ENVF && grep -Eq "^STEALTH_INDEXER=http://127.0.0.1:$IDX_PORT\$" $ENVF || { echo "[warn] ports in $ENVF are not $IDX_PORT/$REL_PORT"; ENV_OK=0; }
   grep -Eq '^STEALTH_START_BLOCK=31700000$' $ENVF || { echo "[warn] STEALTH_START_BLOCK is not 31700000 (v2-era history would be missing)"; ENV_OK=0; }

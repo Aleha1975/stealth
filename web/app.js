@@ -1,4 +1,5 @@
-import { keysFromSignature, keyRequestTypedData, metaAddress, parseMeta, deriveForPayment, checkAnnouncement, decodeMetadata, hex, unhex, keccak, signDigest, randomBytes32 } from "./stealth-crypto.js";
+import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, checkAnnouncement, decodeMetadata, hex, unhex, keccak, signDigest, randomBytes32 } from "./stealth-crypto.js";
+import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
 import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, usedCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
 import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits } from "./chains.js";
@@ -23,7 +24,7 @@ document.querySelectorAll(".tok-sym").forEach(e => e.textContent = SYM);
 { const o = document.querySelectorAll("#token option"); if (o[0]) { o[0].value = "TOKEN"; o[0].textContent = SYM; } if (o[1]) { if (ETHOK) { o[1].value = "NATIVE"; o[1].textContent = NAT; } else o[1].remove(); } }      // ETH as a second pay token: Robinhood Chain only, Base stays USDC only
 document.querySelectorAll(".wd-sym").forEach(e => e.textContent = SYM);
 document.title = "Loophole · " + C.name;
-$("to-meta").placeholder = "st:" + C.key + ":0x… or a pay link";
+$("to-meta").placeholder = "st2:" + C.key + ":… or a pay link";
 const say = (id, msg, cls) => { const e = $(id); e.textContent = msg; e.className = "hint" + (cls ? " " + cls : ""); };
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || "");
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -32,7 +33,7 @@ let acct = null, keys = null, found = [];
 const once = fn => { let on = false; return async (...a) => { if (on) return; on = true; try { return await fn(...a); } finally { on = false; } }; };
 const ethDust = f => f.eth === undefined || f.eth === null ? false : f.eth <= (ethFeeNow ?? 0n);      // an ETH balance that cannot pay for its own transfer
 const isEmpty = f => f.usdc === 0n && (!ETHOK || ethDust(f));      // nothing left to withdraw from this payment (what a private transfer that has left the address leaves behind)
-const hitOf = f => checkAnnouncement(f.legacy && keys && keys.legacy ? keys.legacy : keys, f.eph, null);
+const hitOf = f => checkAny(f.legacy && keys && keys.legacy ? keys.legacy : keys, f.eph, null, checkAnnouncement);      // scheme by key length: 33 bytes = scheme 1, the pq/v1 blob = quantum-private
 const sel = sig => hex(keccak(new TextEncoder().encode(sig)).slice(0, 4));
 const pad = v => (typeof v === "bigint" ? v.toString(16) : String(v).replace(/^0x/, "")).padStart(64, "0");
 const padAddr = a => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");
@@ -106,8 +107,8 @@ $("btn-keys").addEventListener("click", once(async () => {
     // audit 1086/1098 M-1 (accepted risk): this signature IS the master key of every stealth address of this account on every chain; any site that obtains the same signature can spend and see everything.
     say("recv-hint", "WARNING: this signature is the master key to your stealth funds. Sign it ONLY while the address bar shows " + location.host + ". Never sign it for any other site or message that asks for it. Sign the request in your wallet…", "warn");
     const sig = await wallet("eth_signTypedData_v4", [acct, keyRequestTypedData(acct)]);
-    const k1 = keysFromSignature(sig, acct);                       // not active until every check below has passed (1098 L-2)
-    const meta = metaAddress(k1, C.key);
+    const k1 = pqKeysFromSignature(sig, acct);                     // not active until every check below has passed (1098 L-2). secp256k1 keys as before + ML-KEM-768 key from the same signature
+    const meta = metaAddress(k1, C.key), meta2 = metaAddressV2(k1, C.key);      // v1 stays the stored/compared value (same spend/view keys); v2 (quantum-private) is shown and shared
     // remember the public meta-address per account: if a later derivation differs, say so before a link is shared
     let prev = null; try { prev = localStorage.getItem("stealth.meta." + acct); } catch {}
     if (!prev) {                                         // audit 1086 M-3: first derivation on this browser: ask once more; a wallet that signs with random nonces gives other keys each time, and its meta-address could never be re-derived
@@ -123,7 +124,8 @@ $("btn-keys").addEventListener("click", once(async () => {
     }
     keys = k1;
     if (!prev) try { localStorage.setItem("stealth.meta." + acct, meta); } catch {}
-    $("meta").textContent = meta; $("paylink").textContent = location.origin + location.pathname.replace(/[^/]*$/, "") + "app.html?" + (C.key === pickChain("").key ? "" : "chain=" + C.key + "&") + "to=" + meta;
+    $("meta").textContent = meta2; $("paylink").textContent = location.origin + location.pathname.replace(/[^/]*$/, "") + "app.html?" + (C.key === pickChain("").key ? "" : "chain=" + C.key + "&") + "to=" + meta2;
+    if ($("meta-v1")) $("meta-v1").textContent = meta;
     $("recv-out").hidden = false; linkCopied = false; nextStep();
     if (legacyOnly) say("recv-hint", "Your wallet's signatures are non-canonical (high-s). Older payments made to your previous link are found with the legacy keys (scan and withdraw only); do not share the new link until you have moved those funds. WARNING: the key signature is the master key; sign it only on " + location.host + ".", "warn");
     else say("recv-hint", "Keys derived in this browser. They are not stored anywhere. Remember: the key signature is the master key; sign it only on " + location.host + ".", "ok");
@@ -182,10 +184,11 @@ async function scan() {
     if (!eph || !isHash(tx) || !isAddr(stealth)) return;
     const md = decodeMetadata(meta) || {};
     for (const [k, legacy] of K.legacy ? [[K, false], [K.legacy, true]] : [[K, false]]) {       // 1098 L-1: legacy (raw high-s) keys are scanned too
-      const hit = checkAnnouncement(k, eph, md.viewTag);          // view-tag filter first, full check only on a tag match
+      const hit = checkAny(k, eph, md.viewTag, checkAnnouncement);   // scheme by key length (33 bytes: scheme 1; pq/v1 blob: ECDH + ML-KEM); view-tag filter before the address check
       if (!hit || hit.stealth.toLowerCase() !== stealth.toLowerCase()) continue;
       // 1159 M-1: v = the indexer saw our StealthPay announce it and parsed the receipt (history page field 8 / API "verified"); anything else (an old page, a forged Announcer call) stays unverified. One row per stealth address: a verified one wins
-      const rec = { stealth: hit.stealth, tx, block: Number(block) || 0, token: md.token, amount: md.amount, payer: isAddr(payer) ? payer : null, eph, legacy, v: v === 1 || v === true, acct: A };
+      const rec = { stealth: hit.stealth, tx, block: Number(block) || 0, token: md.token, amount: md.amount, payer: isAddr(payer) ? payer : null, eph, legacy, v: v === 1 || v === true, acct: A,
+        pq: eph.length > 68, memo: hit.memo ?? null, memoError: !!hit.memoError };
       foldRow(mine, byStealth, rec);      // b0 = earliest block of any announcement of this address (history pages, tail, unverified too)
       return;
     }
@@ -206,7 +209,7 @@ async function scan() {
     if (loops > 5000) throw new Error("The index returned an implausible number of announcements; stopping.");     // 1098 I-3
     const d = await api("/announcements?since=" + since + "&limit=2000");
     if (!Array.isArray(d.rows)) throw new Error("bad announcements answer");      // 1159 I-3: checked BEFORE iterating
-    for (const r of d.rows) { if (r && r.scheme === 1) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
+    for (const r of d.rows) { if (r && (r.scheme === 1 || r.scheme === PQ_SCHEME_ID)) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
     if (n % 2000 === 0 && n) say("pay-hint", n + " announcements checked…");
     if (!d.rows.length || d.next === since) break; since = d.next;
   }
@@ -490,8 +493,10 @@ function render() {
     const label = !f.v ? (held ? held + " (unverified)" : "unverified payment") : f.token === "ETH" ? fmtEth(f.amount || 0n) + " " + NAT : f.token && f.token.toLowerCase() === USDC.toLowerCase() ? fmtTok(f.amount) + " " + SYM : "payment";
     top.appendChild(el("span", "amt", label)); top.appendChild(el("span", "mono", f.stealth.slice(0, 8) + "…" + f.stealth.slice(-4)));
     row.appendChild(top);
+    if (f.memo != null) row.appendChild(el("div", "note", "Note: " + f.memo));                 // decrypted in this browser; textContent only
+    else if (f.memoError) row.appendChild(el("div", "note", "This payment carries a note that could not be decrypted."));
     const hp = activeHop(f);
-    const small = el("small", null, "block " + f.block + " · " + (hp ? fmtAs(assetKey(hp.st), BigInt(hp.st.amount)) + " " + symAs(assetKey(hp.st)) + " · in private transfer" : (f.usdc === undefined ? "reading balance…" : f.usdc === null ? "balance not read (scan again)" : ethFirst ? "now holds " + fmtEth(f.eth || 0n) + " " + NAT + (f.usdc ? " + " + fmtTok(f.usdc) + " " + SYM : "") : "now holds " + fmtTok(f.usdc) + " " + SYM) + (!ethFirst && f.eth ? " + " + fmtEth(f.eth) + " " + NAT : "")) + " · ");
+    const small = el("small", null, (f.pq ? "quantum-private · " : "") + "block " + f.block + " · " + (hp ? fmtAs(assetKey(hp.st), BigInt(hp.st.amount)) + " " + symAs(assetKey(hp.st)) + " · in private transfer" : (f.usdc === undefined ? "reading balance…" : f.usdc === null ? "balance not read (scan again)" : ethFirst ? "now holds " + fmtEth(f.eth || 0n) + " " + NAT + (f.usdc ? " + " + fmtTok(f.usdc) + " " + SYM : "") : "now holds " + fmtTok(f.usdc) + " " + SYM) + (!ethFirst && f.eth ? " + " + fmtEth(f.eth) + " " + NAT : "")) + " · ");
     const a = el("a", null, "tx"); a.href = C.explorer + "/tx/" + f.tx; a.target = "_blank"; a.rel = "noopener noreferrer"; small.appendChild(a); row.appendChild(small);
     const kk = f.stealth.toLowerCase();
     if (!hp && isEmpty(f) && lostNone.has(kk) && !lost.has(kk) && (self.crossOriginIsolated || lostNone.get(kk).capped)) { const nr = lostNone.get(kk), d = el("div"), ln = el("div", "note", scanText(nr)), bar = el("div", "row"); d.style.marginTop = "8px"; d.appendChild(ln); d.appendChild(bar);      // 1136 F-2: an empty result says what it looked at
@@ -756,7 +761,7 @@ async function showResume() {
     const k = f.stealth.toLowerCase(); if ((hops.get(k) || {}).running) continue;
     const r = await HM.findHop(store, f.stealth, C.key); if (!r || r.rec.st.hidden || ["DONE", "FAILED_IN"].includes(r.rec.st.step)) continue;
     if (f.legacy) continue;                                         // legacy keys: scan and plain withdraw only
-    const hit = checkAnnouncement(keys, f.eph, null); if (!hit || hit.stealth.toLowerCase() !== k) continue;
+    const hit = checkAny(keys, f.eph, null, checkAnnouncement); if (!hit || hit.stealth.toLowerCase() !== k) continue;
     const sv = await staleV1(HM, r, hit);
     if (sv.hide) { await underHopLock(f.stealth, async () => { const cur = await HM.findHop(store, f.stealth, C.key); if (cur) { cur.rec.st = { ...cur.rec.st, hidden: true }; await store.put(cur.key, cur.rec); } }); continue; }
     hops.set(k, { f, hit, running: false, msg: sv.obs ? "The server says there is no ZEC here; rechecking (" + sv.obs.count + "/3)" : "", st: r.rec.st });
@@ -911,8 +916,8 @@ async function requireFresh(stealth) {
 }
 async function payStealth({ token, amount, raw: rawIn = null, d, own = false }) {
   if (!STEALTHPAY) throw new Error("The pay contract is not deployed on " + C.name + " yet");
-  const ephLen = pad(33n), ephData = d.ephPub.slice(2).padEnd(128, "0"), tagWord = d.viewTag.slice(2).padEnd(64, "0");
-  if (token === "TOKEN" && !own) return payGasless({ amount, raw: rawIn, d, ephLen, ephData, tagWord });
+  const ephTail = abiBytesTail(d.eph), tagWord = d.viewTag.slice(2).padEnd(64, "0");   // d.eph: the 33-byte key (scheme 1) or the pq/v1 blob (StealthPay v4)
+  if (token === "TOKEN" && !own) return payGasless({ amount, raw: rawIn, d, ephTail, tagWord });
   if (token === "TOKEN") {
     const raw = rawIn ?? BigInt(Math.round(amount * TUNIT));
     await requireFresh(d.stealth);
@@ -922,18 +927,18 @@ async function payStealth({ token, amount, raw: rawIn = null, d, own = false }) 
       const h = await walletSend({ from: acct, to: USDC, data: "0x095ea7b3" + padAddr(STEALTHPAY) + pad(raw) });
       if (!(await waitReceipt(h)).ok) throw new Error("approve reverted");
     }
-    const data = sel("payToken(address,uint256,address,bytes,bytes1)") + padAddr(USDC) + pad(raw) + padAddr(d.stealth) + pad(160n) + tagWord + ephLen + ephData;
+    const data = sel("payToken(address,uint256,address,bytes,bytes1)") + padAddr(USDC) + pad(raw) + padAddr(d.stealth) + pad(160n) + tagWord + ephTail;
     say("send-hint", "Pay + announce (" + (al < raw ? "2 of 2" : "1 of 1") + ")…");
     return walletSend({ from: acct, to: STEALTHPAY, data }).catch(e => { throw isNotFresh(e) ? new NotFreshError("This one-time address was already used.") : e; });
   }
   const wei = rawIn ?? BigInt(Math.round(amount * NUNIT));      // rawIn = exactly what leaves the wallet (18 decimals do not survive a float)
-  const data = sel("payETH(address,bytes,bytes1)") + padAddr(d.stealth) + pad(96n) + tagWord + ephLen + ephData;
+  const data = sel("payETH(address,bytes,bytes1)") + padAddr(d.stealth) + pad(96n) + tagWord + ephTail;
   await requireFresh(d.stealth);
   return walletSend({ from: acct, to: STEALTHPAY, value: "0x" + wei.toString(16), data }).catch(e => { throw isNotFresh(e) ? new NotFreshError("This one-time address was already used.") : e; });
 }
 /** Token payment with ONE signature and no gas for the payer: EIP-3009 ReceiveWithAuthorization bound (via the nonce) to this exact
  *  stealth address, key, tag, fee and fee recipient; our relayer submits StealthPay.payWithAuthorization and takes `fee` from the amount. */
-async function payGasless({ amount, raw: rawIn = null, d, ephLen, ephData, tagWord }) {
+async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord }) {
   const stats = await api("/relay/stats").catch(() => { throw new Error("The relayer is not reachable."); });
   if (!stats.pay_enabled || !isAddr(stats.relayer) || stats.pay_fee == null) throw new Error("Gasless payments are not available on " + C.name + " right now.");
   if (String(stats.stealthpay || "").toLowerCase() !== STEALTHPAY.toLowerCase()) throw new Error("The relayer serves a different StealthPay contract; refusing.");
@@ -944,9 +949,9 @@ async function payGasless({ amount, raw: rawIn = null, d, ephLen, ephData, tagWo
   await requireFresh(d.stealth);      // audit 1161 M-1: before the signature, which is bound to this address and dies with it
   const bal = BigInt(await readChain("eth_call", [{ to: USDC, data: "0x70a08231" + padAddr(acct) }, "latest"], true));
   if (bal < raw) throw new Error("Your wallet holds less than " + amount + " " + SYM + ".");
-  const args = { chainId: C.chainId, stealthPay: STEALTHPAY, token: USDC, stealth: d.stealth, eph: d.ephPub, viewTag: d.viewTag, fee, feeRecipient: feeTo };
+  const args = { chainId: C.chainId, stealthPay: STEALTHPAY, token: USDC, stealth: d.stealth, eph: d.eph, viewTag: d.viewTag, fee, feeRecipient: feeTo };
   const nonce = paymentNonce(args);
-  const onchain = await readChain("eth_call", [{ to: STEALTHPAY, data: sel("paymentNonce(address,address,bytes,bytes1,uint256,address)") + padAddr(USDC) + padAddr(d.stealth) + pad(192n) + tagWord + pad(fee) + padAddr(feeTo) + ephLen + ephData }, "latest"], true);
+  const onchain = await readChain("eth_call", [{ to: STEALTHPAY, data: sel("paymentNonce(address,address,bytes,bytes1,uint256,address)") + padAddr(USDC) + padAddr(d.stealth) + pad(192n) + tagWord + pad(fee) + padAddr(feeTo) + ephTail }, "latest"], true);
   if (String(onchain).toLowerCase() !== nonce.toLowerCase()) throw new Error("Payment nonce mismatch between this page and the contract; refusing to sign.");
   const msg = "You send " + fmtTok(raw) + " " + SYM + ". The receiver gets " + fmtTok(raw - fee) + " " + SYM + ". The relayer fee for the gas is " + fmtTok(fee) + " " + SYM + " (to " + feeTo + "). You pay no gas.";
   say("send-hint", msg + " Sign in your wallet…");
@@ -956,7 +961,7 @@ async function payGasless({ amount, raw: rawIn = null, d, ephLen, ephData, tagWo
   const sig = splitSig(await wallet("eth_signTypedData_v4", [acct, typed]));
   say("send-hint", "Sending through the relayer…");
   const { r, d: j } = await postRelay(fetch, API + "/relay/pay", {
-    token: USDC, amount: raw.toString(), stealth: d.stealth, eph: d.ephPub, viewTag: d.viewTag, fee: fee.toString(), feeRecipient: feeTo,
+    token: USDC, amount: raw.toString(), stealth: d.stealth, eph: d.eph, viewTag: d.viewTag, fee: fee.toString(), feeRecipient: feeTo,
     auth: { from: acct, validAfter: "0", validBefore: String(validBefore), v: sig.v, r: sig.r, s: sig.s } },
     { onBusy: m => say("send-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, acct, nonce) });
   if (isNotFresh(j.error)) throw new NotFreshError("That one-time address was taken before the payment went through.");
@@ -992,7 +997,9 @@ async function doPay(own) {
     try { const u = new URL(metaIn); metaIn = u.searchParams.get("to") || metaIn; } catch {}
     const mc = chainOfMeta(metaIn);
     if (mc && mc.key !== C.key) throw new Error("This meta-address is for " + mc.name + ". Open this page with ?chain=" + mc.key + " to pay it.");
-    const m = parseMeta(metaIn);
+    const m = parseAnyMeta(metaIn), memo = $("memo") ? $("memo").value.trim() : "";
+    const pq = m.version === 2 && !!C.pq;                         // v2 link on a chain with StealthPay v4: hybrid ECDH + ML-KEM (quantum-private); otherwise scheme 1 with the same spend/view keys
+    if (memo && !pq) throw new Error(m.version === 2 ? "Encrypted notes need quantum-private payments, which are not enabled on " + C.name + " yet. Clear the note to pay." : "This is an older (v1) link: it cannot carry an encrypted note. Clear the note, or ask the receiver for a new link.");
     await ensureChain();
     const token = $("token").value, a = payAmounts(); if (!a) throw new Error("enter an amount");
     const amount = token === "TOKEN" ? Number(a.send) / unit() : fmtEth(a.send);
@@ -1001,8 +1008,8 @@ async function doPay(own) {
     // (gasless: up to 2 new addresses, no gas was spent; own gas: once, after the user agrees)
     let d, tx;
     for (let tries = 0; ; tries++) {
-      d = deriveForPayment(m);
-      say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…");
+      d = pq ? deriveForPaymentPQ(m, { memo }) : (c => ({ ...c, eph: c.ephPub }))(deriveForPayment(m));
+      say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…" + (pq ? " (quantum-private)" : m.version === 2 ? " (classic: quantum-private payments are not enabled on " + C.name + " yet)" : ""));
       try { tx = await payStealth({ token, amount, raw: a.send, d, own }); break; }   // raw = exactly what leaves the wallet, no float round trip
       catch (e) {
         if (!e || !e.notFresh || tries >= (token === "TOKEN" && !own ? 2 : 1)) throw e;
@@ -1014,7 +1021,8 @@ async function doPay(own) {
     const want = token === "TOKEN" ? { stealthPay: STEALTHPAY, stealth: d.stealth, token: USDC, amount: own ? a.send : a.get } : { stealthPay: STEALTHPAY, stealth: d.stealth, token: ETH_TOKEN, amount: a.send };
     const rc = await waitReceipt(tx, x => hasPaid(x, want), token === "TOKEN" && !own);
     if (!rc.ok) throw new Error(rc.unexpected ? "the transaction is mined but the pay contract did not record this payment (tx " + rc.hash + "). Check the explorer." : "the payment reverted: " + tx);
-    say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys.", "ok");
+    say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (m.version === 1 && C.pq ? " Tip: this was an older link; a new link from the receiver makes payments quantum-private." : ""), "ok");
+    if ($("memo")) $("memo").value = "";
   } catch (e) { say("send-hint", e.message || String(e), "bad"); }
 }
 const doPayOnce = once(doPay);

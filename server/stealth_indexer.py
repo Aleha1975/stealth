@@ -2,8 +2,11 @@
 """Stealth: индексатор объявлений ERC-5564 (Base или Robinhood Chain, STEALTH_CHAIN=base|rh) и маленький API для клиента (без ключей, без денег).
 
 Читает события Announcement общего Announcer (0x5564…5564) с блока START в sqlite и отдаёт клиенту пачками; клиент
-проверяет каждую запись своим ключом просмотра у себя. Фильтры против спама: только схема 1, эфемерный ключ ровно
-33 байта, metadata обрезается до 128 байт. Голова: base -- тег "safe"; rh -- latest минус STEALTH_CONFIRMATIONS блоков
+проверяет каждую запись своим ключом просмотра у себя. Фильтры против спама: схема 1 -- эфемерный ключ ровно 33 байта;
+схема PQ_SCHEME (0x4C5051 = 5001297, гибрид ECDH + ML-KEM-768, StealthPay v4) -- блоб ephPub(33) || шифртекст(1088) || заметка (0 или 17..272),
+не больше 1393 байт, и только от наших StealthPay (PAY_CALLERS: иначе любой мог бы засыпать клиентов блобами по 1.4 КБ, каждый из которых
+клиент декапсулирует); metadata обрезается до 128 байт. STEALTHPAY может быть списком через запятую "v4,v3": первый -- текущий, остальные
+признаются как STEALTHPAY_LEGACY. Голова: base -- тег "safe"; rh -- latest минус STEALTH_CONFIRMATIONS блоков
 (быстро видно), а раз в RECONCILE_EVERY секунд окно (safe..голова] перечитывается и строки, изменённые реорганизацией,
 удаляются/вставляются заново. Голова двигается только к блоку, чей хэш вернули две разные точки (одна настроенная -- доверенный провайдер, сверяется parentHash). Одна служба = одна цепь (порт/БД/цепь задаются окружением); конфиг цепей -- chains.json.
 API (127.0.0.1:3873, за nginx как /stealth-api/):
@@ -28,16 +31,22 @@ if CHAIN not in _CH:
 CC = _CH[CHAIN]
 ANNOUNCER = "0x55649E01B5Df198D18D95b5cc5051630cfD45564".lower()
 _ADDR = re.compile(r"^0x[0-9a-f]{40}$"); _TXH = re.compile(r"^0x[0-9a-f]{64}$"); _UINT = re.compile(r"^[0-9]{1,18}$")     # строго: только маленькие буквы после lower(), ни пробелов, ни "_"
-STEALTHPAY = os.environ.get("STEALTHPAY", "").strip().lower()
-if not _ADDR.match(STEALTHPAY):         # аудит 1158 F-2: без адреса фильтр caller молча выключался -> /known признавал бы любое объявление с нужной metadata
-    raise SystemExit("STEALTHPAY: set a valid 0x address (got %r)" % STEALTHPAY[:12])
+# STEALTHPAY=<v4>,<v3> (общий env с релеером): первый -- текущий контракт (через него платит релеер), остальные -- прежние, как STEALTHPAY_LEGACY
+STEALTHPAYS = [a.strip().lower() for a in os.environ.get("STEALTHPAY", "").split(",")]
+STEALTHPAY = STEALTHPAYS[0]
+for _a in STEALTHPAYS:
+    if not _ADDR.match(_a):         # аудит 1158 F-2: без адреса фильтр caller молча выключался -> /known признавал бы любое объявление с нужной metadata
+        raise SystemExit("STEALTHPAY: set a valid 0x address or a comma list of them (got %r)" % _a[:12])
 # Прежние StealthPay той же цепи (через запятую): их платежи остаются «нашими» -- /known их признаёт (релеер выводит с таких адресов), payer считается так же.
 # Индексатор и так читает ВСЕ объявления общего Announcer с START, так что строки старого контракта в БД есть; здесь только признание их платежами через Stealth.
 LEGACY = [a.strip().lower() for a in os.environ.get("STEALTHPAY_LEGACY", "").split(",") if a.strip()]
 for _a in LEGACY:
     if not _ADDR.match(_a):
         raise SystemExit("STEALTHPAY_LEGACY: bad address %r" % _a)
+LEGACY = STEALTHPAYS[1:] + [a for a in LEGACY if a not in STEALTHPAYS]
 PAY_CALLERS = frozenset([STEALTHPAY] + LEGACY)
+PQ_SCHEME = 0x4C5051                                           # StealthPay.PQ_SCHEME_ID ("LPQ"), v4
+PQ_KEY_LEN = 33 + 1088                                         # ephPub || шифртекст ML-KEM-768; затем заметка 0 или 17..272 байт (правило StealthPay._fresh)
 USDC = CC["token"].lower()                                      # токен цепи (USDC на Base, USDG на RH); имя оставлено для совместимости
 MULTICALL3 = CC["multicall3"].lower()
 _sb = os.environ.get("STEALTH_START_BLOCK") or CC.get("start_block")
@@ -185,14 +194,20 @@ def decode(log):
     if len(t) != 4:
         return None
     scheme = int(t[1], 16)
-    if scheme != 1:
+    if scheme not in (1, PQ_SCHEME):
         return None
     stealth = "0x" + t[2][-40:]; caller = "0x" + t[3][-40:]
+    if scheme == PQ_SCHEME and caller.lower() not in PAY_CALLERS:     # антиспам: PQ-объявления принимаем только от наших StealthPay
+        return None
     data = bytes.fromhex(log["data"][2:])
     o1 = int.from_bytes(data[0:32], "big"); o2 = int.from_bytes(data[32:64], "big")
     l1 = int.from_bytes(data[o1:o1 + 32], "big"); eph = data[o1 + 32:o1 + 32 + l1]
     l2 = int.from_bytes(data[o2:o2 + 32], "big"); meta = data[o2 + 32:o2 + 32 + l2]
-    if len(eph) != 33 or eph[0] not in (2, 3):
+    if not eph or eph[0] not in (2, 3):
+        return None
+    if scheme == 1 and len(eph) != 33:
+        return None
+    if scheme == PQ_SCHEME and not (len(eph) == PQ_KEY_LEN or PQ_KEY_LEN + 17 <= len(eph) <= PQ_KEY_LEN + 272):
         return None
     meta = meta[:MAX_META]
     tx = log["transactionHash"]

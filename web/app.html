@@ -35,9 +35,11 @@
         <button class="btn" id="btn-keys">Derive my keys</button>
         <p class="note" id="keys-hint">Sign once to create your private keys. No payment, no gas.</p>
         <div id="recv-out" hidden>
-          <div class="box"><div class="lbl">meta-address</div><div class="mono" id="meta"></div></div>
+          <div class="box"><div class="lbl">meta-address · quantum-private</div><div class="mono" id="meta"></div></div>
           <div class="box"><div class="lbl">pay link</div><div class="mono" id="paylink"></div></div>
           <div class="row"><button class="btn ghost" id="copy-link">Copy link</button><button class="btn ghost" id="copy-meta">Copy meta-address</button></div>
+          <p class="note" style="margin-top:12px">Payments to this link can’t be linked to you later, even by a quantum computer.</p>
+          <details class="note"><summary>Older short link (v1)</summary><div class="mono" id="meta-v1"></div><p>Still works and reaches the same keys, but without the post-quantum layer. Links you shared before keep working.</p></details>
         </div>
         <div class="hint" id="recv-hint"></div>
       </div>
@@ -73,13 +75,14 @@
 
       <div class="pane" id="pane-pay" hidden>
         <h3>Pay a link</h3>
-        <label>recipient meta-address or link</label><input id="to-meta" placeholder="st:…:0x… or https://app.deepyield.ai/stealth/?to=…" autocomplete="off" spellcheck="false">
+        <label>recipient meta-address or link</label><input id="to-meta" placeholder="st2:… or https://app.deepyield.ai/stealth/?to=…" autocomplete="off" spellcheck="false">
         <div class="row" style="gap:16px">
           <div style="flex:1;min-width:110px"><label>you pay</label><input id="amount" placeholder="5" inputmode="decimal"></div>
           <div style="flex:1;min-width:110px"><label>receiver gets</label><input id="amount-get" placeholder="4.95" inputmode="decimal"></div>
           <div style="width:120px"><label>token</label><select id="token"><option value="TOKEN"></option><option value="NATIVE"></option></select></div>
         </div>
         <div class="note" id="pay-calc"></div>
+        <label>note for the receiver (optional, encrypted, only they can read it)</label><input id="memo" maxlength="255" placeholder="e.g. invoice 42" autocomplete="off" spellcheck="false">
         <div class="row"><button class="btn" id="btn-pay">Pay</button></div>
         <div class="hint" id="send-hint"></div>
         <p class="note" id="pay-gas-note">One signature, no gas.</p>

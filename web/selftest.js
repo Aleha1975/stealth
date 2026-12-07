@@ -1,5 +1,7 @@
 import { deriveForPayment, checkAnnouncement, metaAddress, keysFromSignature, signKeyRequestWith, addressFromPriv, unhex, hex, secpUtils, decodeMetadata, KEY_DOMAIN, keyRequestTypedData } from "./stealth-crypto.js";
 import { paymentNonce } from "./pay-auth.js";
+import { kemKeysFromRS, pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAnnouncementPQ, checkAny, abiBytesTail, isPqKeyLength, PQ_SCHEME_ID } from "./stealth-pq.js";
+import { keccak_256 } from "./vendor/noble.js";
 import { CHAINS, pickChain, chainOfMeta } from "./chains.js";
 import { signSession, encodeNonce, base58, encodeSecpSignature, randomSplit, buildQuoteRequest, personalHash, SESSION_SIGNIN } from "./private-withdraw.js";
 const out = document.getElementById("out"); const lines = [];
@@ -67,5 +69,38 @@ try {
   { const r = buildQuoteRequest({ from: CHAINS.rh, to: CHAINS.base, amount: 5_000_000n, recipient: "0x" + "22".repeat(20), refundTo: "0x" + "11".repeat(20), dry: true, now: 0 });
     check("quote request: assets, refund to stealth, ORIGIN_CHAIN/DESTINATION_CHAIN", r.originAsset === "nep141:hood-0x5fc5360d0400a0fd4f2af552add042d716f1d168.omft.near" && r.destinationAsset === "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near" && r.refundTo === "0x" + "11".repeat(20) && r.refundType === "ORIGIN_CHAIN" && r.depositType === "ORIGIN_CHAIN" && r.recipientType === "DESTINATION_CHAIN" && r.swapType === "EXACT_INPUT" && r.slippageTolerance === 100 && r.confidentiality === "public" && r.amount === "5000000");
     check("chains: privateWithdraw flag on base and rh", CHAINS.base.privateWithdraw === true && CHAINS.rh.privateWithdraw === true); }
-  say((bad ? "RESULT FAIL " : "RESULT PASS ") + ok + " checks ok, " + bad + " failed, vectors " + vectors.length);
+  // ---- quantum-private scheme (stealth-pq.js): vectors from server/pq_ref.py (kyber-py + coincurve + pycryptodome, independent code)
+  const pqv = await (await fetch("./pq_vectors.json")).json();
+  for (const [i, v] of pqv.entries()) {
+    const kk = kemKeysFromRS(unhex(v.rs));
+    const pk = { spendPriv: unhex(v.spend_priv), viewPriv: unhex(v.view_priv), spendPub: secpUtils.getPublicKey(unhex(v.spend_priv), true), viewPub: secpUtils.getPublicKey(unhex(v.view_priv), true), ...kk };
+    check("pq vec" + i + ": ML-KEM keys == kyber-py", hex(keccak_256(kk.kemPub)) === v.kem_pub_keccak && hex(keccak_256(kk.kemSecret)) === v.kem_secret_keccak);
+    check("pq vec" + i + ": meta v2", metaAddressV2(pk, "rh") === v.meta_v2);
+    const d = deriveForPaymentPQ(v.meta_v2, { ephPriv: unhex(v.eph_priv), kemMsg: unhex(v.kem_m), memo: v.memo });
+    check("pq vec" + i + ": sender blob, address, tag", d.eph === v.eph && d.stealth.toLowerCase() === v.stealth && d.viewTag === v.view_tag);
+    const r = checkAnnouncementPQ(pk, v.eph, v.view_tag);
+    check("pq vec" + i + ": receiver key and memo", !!r && r.stealthPriv === v.stealth_priv && (r.memo ?? "") === v.memo);
+  }
+  {
+    const P = pqKeysFromSignature(sig27, account), Q = pqKeysFromSignature(sig0, account);
+    check("pq keys deterministic from the same signature (v 0/27)", hex(P.kemPub) === hex(Q.kemPub) && P.kemPub.length === 1184 && hex(P.spendPriv) === hex(k1.spendPriv));
+    { const sg = secpUtils.Signature.fromCompact(unhex(sig27).slice(0, 64)), hs = new secpUtils.Signature(sg.r, secpUtils.CURVE.n - sg.s);
+      const sigHigh = hex(hs.toCompactRawBytes()) + (27 + ((v27 - 27) ^ 1)).toString(16).padStart(2, "0"), H = pqKeysFromSignature(sigHigh, account);
+      check("pq keys: a high-s signature gives the same KEM key and v2 link (canonical r||s)", hs.hasHighS() && hex(H.kemPub) === hex(P.kemPub) && metaAddressV2(H, "rh") === metaAddressV2(P, "rh") && !H.legacy?.kemPub); }
+    const m2 = metaAddressV2(P, "rh"), pm = parseAnyMeta(m2), pm1 = parseAnyMeta(metaAddress(P, "rh"));
+    check("v2 and v1 meta parse", pm.version === 2 && hex(pm.kemPub) === hex(P.kemPub) && pm1.version === 1 && !pm1.kemPub && chainOfMeta(m2).key === "rh" && pickChain("?to=" + m2).key === "rh");
+    const d = deriveForPaymentPQ(pm, { memo: "thanks ✓" }), r = checkAny(P, d.eph, d.viewTag, checkAnnouncement);
+    check("v2 round trip with memo (scheme " + PQ_SCHEME_ID + ")", !!r && r.stealth === d.stealth && r.memo === "thanks ✓" && addressFromPriv(unhex(r.stealthPriv)) === d.stealth);
+    const c = deriveForPayment(pm); check("classic payment to a v2 link still found", checkAny(P, c.ephPub, c.viewTag, checkAnnouncement)?.stealth === c.stealth);
+    const O = pqKeysFromSignature(signKeyRequestWith(other, addressFromPriv(other)), addressFromPriv(other));
+    check("other keys cannot find a v2 payment", (checkAny(O, d.eph, null, checkAnnouncement)?.stealth ?? null) !== d.stealth);
+    const b = unhex(d.eph); b[b.length - 3] ^= 1; const t = checkAnnouncementPQ(P, hex(b), d.viewTag);
+    check("tampered memo rejected, payment still found", !!t && t.stealth === d.stealth && t.memo === null && t.memoError);
+    const b2 = unhex(d.eph); b2[700] ^= 1; check("tampered ciphertext: not found", (checkAnnouncementPQ(P, hex(b2), null)?.stealth ?? null) !== d.stealth);
+    check("wrong tag rejected", checkAnnouncementPQ(P, d.eph, "0x" + ((parseInt(d.viewTag, 16) + 1) & 255).toString(16).padStart(2, "0")) === null);
+    check("abi bytes tail", abiBytesTail("0x" + "ab".repeat(33)) === (33).toString(16).padStart(64, "0") + "ab".repeat(33) + "0".repeat(62) && abiBytesTail(d.eph).length === 64 + Math.ceil(b.length / 32) * 64);
+    check("pq length rule", isPqKeyLength(1121) && !isPqKeyLength(1122) && isPqKeyLength(1138) && isPqKeyLength(1393) && !isPqKeyLength(1394) && !isPqKeyLength(33));
+    check("pq flag present per chain", typeof CHAINS.rh.pq === "boolean" && typeof CHAINS.base.pq === "boolean");
+  }
+  say((bad ? "RESULT FAIL " : "RESULT PASS ") + ok + " checks ok, " + bad + " failed, vectors " + vectors.length + " + pq " + pqv.length);
 } catch (e) { say("RESULT ERROR " + (e && e.stack || e)); }

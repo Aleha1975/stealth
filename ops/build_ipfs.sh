@@ -10,7 +10,7 @@ while [ $# -gt 0 ]; do case "$1" in --api-base) API_BASE="$2"; shift;; *) echo "
 API_BASE="${API_BASE%/}"; OUT="$ROOT/ops/build"; SITE="$OUT/ipfs/site"; CAR="$OUT/stealth-web.car"
 rm -rf "$OUT/ipfs"; mkdir -p "$SITE"
 # only what the page needs (no tests/vectors)
-( cd "$ROOT/web" && cp -R index.html app.js chains.js pay-auth.js private-withdraw.js stealth-crypto.js vendor "$SITE/" )
+( cd "$ROOT/web" && cp -R index.html app.js chains.js pay-auth.js private-withdraw.js stealth-crypto.js stealth-pq.js vendor "$SITE/" )
 # ---- REWRITES (in the copy only) ----
 # 1. API base: same-origin "/stealth-api" -> absolute origin (CORS needed)
 sed -i.bak -e "s#\"/stealth-api/rh\"#\"$API_BASE/stealth-api/rh\"#g" -e "s#\"/stealth-api\"#\"$API_BASE/stealth-api\"#g" "$SITE/chains.js" "$SITE/app.js"
