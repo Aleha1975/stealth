@@ -186,3 +186,18 @@ ssh root@46.224.154.72 '
 ```
 
 Rows above stay; the re-read only inserts what is missing; `/known` stays closed until that pass completes.
+
+## Round 2 (audit 1295 fixes): what changes on the next deploy
+
+Files: `server/stealth_indexer.py`, `server/relayer.mjs`, `server/chains.json` (Base gets `"l1_fee_oracle"`), web
+`app.html`, `app.js`, `chains.js`, `stealth-pq.js` (comment only), `index.html`, `blueprint/index.html`. No contract change.
+
+- Indexer: `/announcements` is cut at ~1.5 MB (`STEALTH_ANN_MAX_BODY`, bytes) and at most 4 uncached builds run at once
+  (`STEALTH_ANN_MAX_INFLIGHT`, 503 + Retry-After above it). Defaults need no env change. The web scan pages until an
+  empty answer and retries a 503, so the old page also works with the new indexer; ship web and indexer together anyway.
+- Relayer: on Base the L1 data fee is read from the GasPriceOracle (`0x42..0F`, from chains.json; override
+  `STEALTH_RELAY_L1_ORACLE`, empty = off) and counted in the estimate, the daily budget and the receipt. Default fee
+  ceiling is now budget / 4 / 297600 (was / 250000): Base 0.0002 ETH/day -> ~0.168 gwei. New per-transaction cost
+  ceiling (L2 + L1) `STEALTH_RELAY_MAX_TX_COST_WEI`, default max(budget / 4, ceiling x 297600). Smoke check: one
+  gasless PQ payment, then `/relay/stats` `gas_spent_today_eth` includes the L1 fee shown on Basescan.
+- Check that `STEALTH_RELAY_PAY_FEE` (USDC) still covers L2 gas + L1 fee of a PQ payment at today's prices.
