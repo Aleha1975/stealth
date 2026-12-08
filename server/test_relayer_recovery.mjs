@@ -2,7 +2,7 @@
    No anvil, no network, no funds: a fake JSON-RPC node (below) holds the chain; the relayer runs as a child process against it (each scenario its own env / state file).
    Run: node test_relayer_recovery.mjs      (a few minutes' worth of seconds: STUCK_S and the poll gaps are 1 s or less) */
 import { spawn, spawnSync } from "child_process"; import fs from "fs"; import os from "os"; import path from "path"; import http from "http"; import { fileURLToPath } from "url";
-import { parseTransaction, recoverTransactionAddress, keccak256, parseAbi, decodeFunctionData, encodeAbiParameters, toHex, getAddress, hexToBigInt, parseSignature, encodeFunctionResult, decodeAbiParameters } from "viem";
+import { parseTransaction, recoverTransactionAddress, toFunctionSelector, keccak256, parseAbi, decodeFunctionData, encodeAbiParameters, toHex, getAddress, hexToBigInt, parseSignature, encodeFunctionResult, decodeAbiParameters } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { clientIp, parseAllow, lockHolderAlive, procStart } from "./relay-util.mjs";
 
@@ -11,6 +11,7 @@ const CC = JSON.parse(fs.readFileSync(path.join(HERE, "chains.json"), "utf8")).r
 const TOKEN = getAddress(CC.token), SP = getAddress("0x" + "99".repeat(20)), GWEI = 1_000_000_000n;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hx = n => "0x" + BigInt(n).toString(16);
+const L1_ABI = parseAbi(["function getL1Fee(bytes _data) view returns (uint256)"]), L1_SEL = toFunctionSelector("getL1Fee(bytes)"), ORACLE = "0x420000000000000000000000000000000000000f";
 const key = a => String(a).toLowerCase();
 
 // ---------------------------------------------------------------- fake node
@@ -49,6 +50,7 @@ function makeNode() {
         const data = p[0].data || p[0].input, sel = data.slice(0, 10);
         if (sel === "0x70a08231") return "0x" + (10n ** 12n).toString(16).padStart(64, "0");   // balanceOf
         if (sel === "0xe94a0102") return "0x" + "0".repeat(64);                                                                 // authorizationState: unused
+        if (sel === L1_SEL) { c.l1Reads = (c.l1Reads || 0) + 1; c.l1Arg = decodeFunctionData({ abi: L1_ABI, data }).args[0]; c.l1To = key(p[0].to); if (c.l1Fail) throw rpcErr("execution reverted"); return "0x" + BigInt(c.l1Fee || 0n).toString(16).padStart(64, "0"); }   // audit 1295 L-11: GasPriceOracle.getL1Fee(bytes)
         if (sel === "0xc497da8d") { c.usedReads = (c.usedReads || 0) + 1; return "0x" + (process.env.FAKE_STEALTH_USED === "1" || c.stealthUsed ? "1" : "0").padStart(64, "0"); }   // StealthPay.used(address)
         const d = decodeFunctionData({ abi: parseAbi(["function paymentNonce(address token, address stealthAddress, bytes ephemeralPubKey, bytes1 viewTag, uint256 fee, address feeRecipient) view returns (bytes32)"]), data });
         const [token, stealth, eph, tag, f, feeTo] = d.args;
@@ -76,7 +78,7 @@ function makeNode() {
       }
       case "eth_getTransactionReceipt": {
         const t = c.mined.get(p[0]); if (!t) return null;
-        return { transactionHash: t.hash, status: "0x1", gasUsed: hx(150_000), cumulativeGasUsed: hx(150_000), effectiveGasPrice: hx(t.eff), blockNumber: hx(t.block), blockHash: "0x" + "bb".repeat(32), transactionIndex: "0x0", from: t.from, to: t.to, logs: [], logsBloom: "0x" + "00".repeat(256), type: "0x2", contractAddress: null };
+        return { ...(c.l1Fee !== undefined ? { l1Fee: hx(c.l1Fee) } : {}), transactionHash: t.hash, status: "0x1", gasUsed: hx(150_000), cumulativeGasUsed: hx(150_000), effectiveGasPrice: hx(t.eff), blockNumber: hx(t.block), blockHash: "0x" + "bb".repeat(32), transactionIndex: "0x0", from: t.from, to: t.to, logs: [], logsBloom: "0x" + "00".repeat(256), type: "0x2", contractAddress: null };
       }
       default: throw rpcErr("method not supported by the fake node: " + method, -32601);
     }
@@ -92,7 +94,7 @@ function makeNode() {
 // ---------------------------------------------------------------- child (the relayer under test)
 const RECEIVE = { ReceiveWithAuthorization: [{ name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" }] };
 async function payBody(R, amount = 2_000_000n, fee = 50_000n) {
-  const payer = privateKeyToAccount(generatePrivateKey()), stealth = privateKeyToAccount(generatePrivateKey()).address, eph = "0x02" + "11".repeat(32), tag = "0x12", feeTo = R.account.address;
+  const payer = privateKeyToAccount(generatePrivateKey()), stealth = privateKeyToAccount(generatePrivateKey()).address, eph = "0x02" + "11".repeat(Number(process.env.PAY_EPH_LEN || 33) - 1), tag = "0x12", feeTo = R.account.address;   // PAY_EPH_LEN=1393: the largest PQ blob (audit 1295)
   const nonce = R.localPaymentNonce(TOKEN, stealth, eph, tag, fee, feeTo), vb = BigInt(Math.floor(Date.now() / 1000) + 3600);
   const sig = parseSignature(await payer.signTypedData({ domain: { name: CC.domain.name, version: CC.domain.version, chainId: CC.id, verifyingContract: TOKEN }, types: RECEIVE, primaryType: "ReceiveWithAuthorization",
     message: { from: payer.address, to: SP, value: amount, validAfter: 0n, validBefore: vb, nonce } }));
@@ -229,7 +231,8 @@ const priceOf = t => t.maxFeePerGas ?? t.gasPrice;
 { const node = makeNode(); await node.listen();
   const ceilDefault = (b) => { const r = spawnSync("node", ["--input-type=module", "-e", `process.env.RELAYER_KEY="${KEY}"; process.env.STEALTH_RELAY_STATE="${path.join(tmp, "cd" + b + ".json")}"; process.env.STEALTH_RELAY_LOG="${path.join(tmp, "cd.log")}"; const R = await import("${"file://" + path.join(HERE, "relayer.mjs")}"); console.log("ok")`], { encoding: "utf8", env: { ...process.env, STEALTH_ENV_ONLY: "1", STEALTH_CHAIN: "rh", STEALTH_RPC: node.url, STEALTHPAY: SP, STEALTH_RELAY_PAY_FEE_MIN: "50000", STEALTH_RELAY_GAS_BUDGET_WEI: b, STEALTH_RELAY_MAX_FEE_WEI: "" } }); return r; };
   const src = fs.readFileSync(path.join(HERE, "relayer.mjs"), "utf8");
-  ok("L-2 default ceiling = budget / 4 / 250000 (Base 0.0002 ETH -> 0.2 gwei, RH 0.01 ETH -> 10 gwei)", /GAS_BUDGET_WEI_PER_DAY \/ CEIL_DAY_SHARE \/ CEIL_REF_GAS/.test(src) && 200000000000000n / 4n / 250000n === 200_000_000n && 10000000000000000n / 4n / 250000n === 10n * GWEI);
+  ok("L-2 default ceiling = budget / 4 / CEIL_REF_GAS", /GAS_BUDGET_WEI_PER_DAY \/ CEIL_DAY_SHARE \/ CEIL_REF_GAS/.test(src));
+  ok("1295 L-12 CEIL_REF_GAS is sized for the largest PQ blob: 250000 + (1121 + 272 - 33) x 28 x 1.25 = 297600 (Base 0.0002 ETH/day -> ~0.168 gwei)", /const PQ_KEY_LEN = 33 \+ 1088, PQ_MEMO_MAX = 272;/.test(src) && /PQ_EXTRA_GAS = BigInt\(PQ_KEY_LEN \+ PQ_MEMO_MAX - 33\) \* \(16n \+ 12n\) \* 125n \/ 100n/.test(src) && /CEIL_REF_GAS = CEIL_REF_GAS_V1 \+ PQ_EXTRA_GAS/.test(src) && 250000n + 1360n * 28n * 125n / 100n === 297600n && 200000000000000n / 4n / 297600n === 168010752n);
   ok("L-2 a budget too small for a non-zero ceiling stops the start", ceilDefault("1000").status === 1 && /fee ceiling is 0/.test(ceilDefault("1000").stderr));
   node.srv.close(); }
 { // replacement refused by the daily budget (charged, not free), and the reserve is left untouched
@@ -450,5 +453,31 @@ for (const [name, hostile] of [["input", { input: EVIL }], ["target", { to: ATTA
   ok("1164 I-1 unparsable entries are dropped (and reported), never the '-' bucket", !A.has("-") && dropped.join("|") === "my.host.name|1.2.3|999.1.1.1|-|junk" && A.size === 3 && A.has("9.9.9.9") && A.has("2001:db8:0:0::/64") && A.has("1.2.3.4"), [...A].join(",") + " / " + dropped.join("|"));
   ok("1164 I-1 clientIp: a junk rightmost hop never yields a value that could match an allow-list bucket", ["1.2", "::::", "a.b", "1.2.3.4.5", "999.1.1.1x", "1:2"].every(x => clientIp("127.0.0.1", "9.9.9.9, " + x) === "-") && clientIp("127.0.0.1", "10.0.0.1") === "10.0.0.1");
   ok("1164 I-2 an IPv6 allow entry covers its whole /64 (documented), an IPv4 entry exactly one address", parseAllow("2001:db8::1").has("2001:db8:0:0::/64") && !parseAllow("1.2.3.4").has("1.2.3.5")); }
+
+// ---- audit 1295 L-11 / L-12: the Base L1 data fee is in the estimate, the budget reserve, the receipt reconciliation and the per-transaction ceiling
+{ const node = makeNode(); await node.listen(); node.mining = true; node.l1Fee = 7n * 10n ** 12n;      // 7e12 wei L1 fee (a PQ blob at a high blob price)
+  const e = env(node, "l1a", { STEALTH_RELAY_L1_ORACLE: ORACLE });
+  const c = run(e, "pay", { LINGER_MS: "2500", PAY_EPH_LEN: "1393" }); const hash = (await c.wait("hash"))?.hash; await c.exit;
+  const want = 150_000n * (GWEI + GWEI / 10n) + 7n * 10n ** 12n;
+  ok("1295 L-11 the oracle is read with the serialized payWithAuthorization carrying the whole PQ blob", !!hash && node.l1Reads === 1 && node.l1To === ORACLE && (node.l1Arg.length - 2) / 2 > 1393 && node.l1Arg.includes("11".repeat(1392)), String(node.l1Reads) + " " + (node.l1Arg || "").length);
+  ok("1295 L-11 the day's gas after the receipt = gasUsed x price + receipt.l1Fee (reserve reconciled, L1 fee counted)", BigInt(stateOf(e)?.gas ?? -1) === want, String(stateOf(e)?.gas) + " want " + want);
+  node.srv.close(); }
+{ const node = makeNode(); await node.listen(); node.l1Fee = 3n * 10n ** 17n;       // above max(budget / 4, FEE_CEIL x CEIL_REF_GAS) = 2.5e17 for the 1e18 test budget
+  const e = env(node, "l1b", { STEALTH_RELAY_L1_ORACLE: ORACLE });
+  const c = run(e, "pay", { LINGER_MS: "300", PAY_EPH_LEN: "1393" }); const err = await c.wait("error"); await c.exit;
+  ok("1295 L-11/L-12 an L1 fee that takes one payment above the per-transaction ceiling: 503, nothing signed, nothing charged, ALERT", err && err.name === "Upstream" && node.sends.length === 0 && (stateOf(e)?.gas ?? "0") === "0" && /ALERT fee ceiling exceeded: tx cost/.test(logOf(e)), JSON.stringify(err) + " sends " + node.sends.length);
+  node.srv.close(); }
+{ const node = makeNode(); await node.listen(); node.l1Fail = true;
+  const e = env(node, "l1c", { STEALTH_RELAY_L1_ORACLE: ORACLE });
+  const c = run(e, "pay", { LINGER_MS: "300" }); const err = await c.wait("error"); await c.exit;
+  ok("1295 L-11 a failed oracle read is Upstream (503), nothing sent or charged", err && err.name === "Upstream" && node.sends.length === 0 && (stateOf(e)?.gas ?? "0") === "0", JSON.stringify(err));
+  node.srv.close(); }
+{ const node = makeNode(); await node.listen(); node.mining = true;
+  const e = env(node, "l1d");
+  const c = run(e, "pay", { LINGER_MS: "2500" }); const hash = (await c.wait("hash"))?.hash; await c.exit;
+  ok("1295 L-11 without an oracle (Robinhood Chain) nothing is read and the day's gas is gasUsed x price as before", !!hash && !node.l1Reads && BigInt(stateOf(e)?.gas ?? -1) === 150_000n * (GWEI + GWEI / 10n), String(stateOf(e)?.gas));
+  const cc = JSON.parse(fs.readFileSync(path.join(HERE, "chains.json"), "utf8"));
+  ok("1295 L-11 chains.json: Base names the GasPriceOracle predeploy, Robinhood Chain none", key(cc.base.l1_fee_oracle) === ORACLE && !cc.rh.l1_fee_oracle);
+  node.srv.close(); }
 
 console.log(fails ? "\nFAILED " + fails + " of " + rows.length : "\nALL PASS " + rows.length); process.exit(fails ? 1 : 0);

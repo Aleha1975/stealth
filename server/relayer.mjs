@@ -23,7 +23,7 @@
 import { makeScreen } from "./sanctions/screen.mjs";
 import { clientIp, cleanLog, neutral, safeIp, capMap, makeFailBudget, makeTokenBucket, makeLineLimiter, makeCounters, parseAllow, lockHolderAlive, procStart, ipKey, parseEnvLine, isLowS, failWeight, classifyError, rateLimited, payFeeFor, Refusal, Upstream } from "./relay-util.mjs";
 import http from "http"; import fs from "fs"; import path from "path"; import { fileURLToPath, pathToFileURL } from "url";
-import { createPublicClient, createWalletClient, http as vhttp, fallback, parseAbi, formatEther, getAddress, defineChain, encodeAbiParameters, encodeFunctionData, keccak256, toHex, recoverTypedDataAddress, isAddress } from "viem";
+import { createPublicClient, createWalletClient, http as vhttp, fallback, parseAbi, formatEther, getAddress, defineChain, encodeAbiParameters, encodeFunctionData, keccak256, toHex, recoverTypedDataAddress, isAddress, serializeTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // audit 1087 L-2: the foreign project's file (/opt/mprhedged) may only lend RPC URLs, never the hot key or limits; our own file may set anything. Quoted values keep # and quotes.
@@ -68,9 +68,21 @@ const GAS_BUDGET_WEI_PER_DAY = BigInt(E.STEALTH_RELAY_GAS_BUDGET_WEI || "2000000
 // audit 1160 L-2: hard ceiling on maxFeePerGas / gasPrice of EVERY transaction we sign (send, replacement, gap fill). Default derived from the budget: one transaction of the largest kind we send
 // (payWithAuthorization ~177k gas, x1.25 pad ~221k, rounded up to CEIL_REF_GAS) may cost at most 1/CEIL_DAY_SHARE of the daily budget even if the fee market spikes. Base 0.0002 ETH/day -> 0.2 gwei
 // (about 10x the usual base fee), RH 0.01 ETH/day -> 10 gwei (about 500x). Above it the relayer answers 503 (nothing charged) instead of signing. Override: STEALTH_RELAY_MAX_FEE_WEI.
-const CEIL_REF_GAS = 250_000n, CEIL_DAY_SHARE = 4n;
+// audit 1295 L-12: the reference is sized for the PQ blob (StealthPay v4): the largest key is PQ_KEY_LEN + PQ_MEMO_MAX bytes, i.e. PQ_KEY_LEN + PQ_MEMO_MAX - 33 bytes more than the 33-byte key of
+// the 250k classic reference. Per extra byte: 16 gas of calldata (worst case, every byte non-zero) + up to 12 gas of execution (log data 8, copy and hash; measured: +12k for the 1393-byte blob in
+// test/StealthPayPQ.t.sol test_gas_v1_vs_pq), x1.25 pad -> 250000 + 1360 x 28 x 1.25 = 297600 gas. Base 0.0002 ETH/day -> ~0.168 gwei.
+const PQ_KEY_LEN = 33 + 1088, PQ_MEMO_MAX = 272;
+const CEIL_REF_GAS_V1 = 250_000n, PQ_EXTRA_GAS = BigInt(PQ_KEY_LEN + PQ_MEMO_MAX - 33) * (16n + 12n) * 125n / 100n;
+const CEIL_REF_GAS = CEIL_REF_GAS_V1 + PQ_EXTRA_GAS, CEIL_DAY_SHARE = 4n;
 const FEE_CEIL = BigInt(E.STEALTH_RELAY_MAX_FEE_WEI || (GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE / CEIL_REF_GAS).toString());
 if (FEE_CEIL <= 0n) { console.error("fee ceiling is 0: raise STEALTH_RELAY_GAS_BUDGET_WEI or set STEALTH_RELAY_MAX_FEE_WEI"); process.exit(1); }
+// audit 1295 L-11: on an OP-stack chain (Base) a transaction also pays an L1 data fee that grows with calldata (a PQ payment carries 1.1-1.4 KB). It is read from the GasPriceOracle predeploy
+// (getL1Fee over the serialized unsigned transaction, as viem's op-stack estimateL1Fee does), padded like the gas, and added to the estimate, the daily budget reserve and the receipt reconciliation
+// (receipt.l1Fee). chains.json "l1_fee_oracle" (Base: 0x420000000000000000000000000000000000000F); none on Robinhood Chain (Arbitrum Orbit charges L1 cost inside gasUsed). Override: STEALTH_RELAY_L1_ORACLE ("" = off).
+const L1_ORACLE = (() => { const v = String(E.STEALTH_RELAY_L1_ORACLE ?? CC.l1_fee_oracle ?? "").trim(); if (!v) return null; if (!/^0x[0-9a-fA-F]{40}$/.test(v)) { console.error("bad L1 fee oracle address (chains.json l1_fee_oracle / STEALTH_RELAY_L1_ORACLE)"); process.exit(1); } return getAddress(v); })();
+// audit 1295 L-11/L-12: hard ceiling on the TOTAL cost of one new transaction (padded L2 gas x price + padded L1 data fee), else 503 (nothing charged). Default: the cost of the reference transaction
+// at the ceiling price, i.e. 1/CEIL_DAY_SHARE of the daily budget with the default FEE_CEIL (an explicit STEALTH_RELAY_MAX_FEE_WEI above the default raises it with the price). Override: STEALTH_RELAY_MAX_TX_COST_WEI.
+const TX_COST_CEIL = BigInt(E.STEALTH_RELAY_MAX_TX_COST_WEI || (() => { const a = GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE, b = FEE_CEIL * CEIL_REF_GAS; return a > b ? a : b; })().toString());
 const MIN_VALUE = BigInt(E.STEALTH_RELAY_MIN_USDC || "100000");                                  // $0.10 (токен 6 знаков на обеих цепях)
 const FEE_MIN = BigInt(E.STEALTH_RELAY_FEE_MIN || "0");                                          // 0 = комиссия выключена
 // audit 1160 L-3: the withdraw fee is a product decision (off today: the address already paid a StealthPay deposit fee to become "known"). An operator who turns it on as policy can make the relayer refuse to run without it.
@@ -308,6 +320,18 @@ async function cachedFees() {
   if (priceOf(f) > FEE_CEIL) { alertOnce("fee ceiling exceeded: market", priceOf(f), "wei > ceiling", FEE_CEIL); throw new Upstream("network fees are very high right now, try again later"); }
   return f;
 }
+const l1Abi = parseAbi(["function getL1Fee(bytes _data) view returns (uint256)"]);
+/** audit 1295 L-11: padded L1 data fee (wei) of a transaction to `to` with `data` and gas limit `gas`; 0n where the chain has no oracle. A failed read is Upstream (503, nothing charged), never the payer's fault. */
+export async function l1FeeOf(to, data, gas) {
+  if (!L1_ORACLE) return 0n;
+  const ser = serializeTransaction({ type: "eip1559", chainId: CC.id, nonce: Math.max(0, localNonce ?? 0), gas, maxFeePerGas: FEE_CEIL, maxPriorityFeePerGas: FEE_CEIL, to, value: 0n, data });   // the size the sequencer will see (signature aside)
+  let f; try { f = await pub.readContract({ address: L1_ORACLE, abi: l1Abi, functionName: "getL1Fee", args: [ser] }); } catch (e) { throw new Upstream("L1 fee oracle unavailable: " + String(e && (e.shortMessage || e.message) || e).slice(0, 60)); }
+  return BigInt(f) * GAS_PAD_PCT / 100n;
+}
+/** audit 1295 L-11/L-12: refuse (503, nothing charged) a transaction whose padded total cost is above TX_COST_CEIL. */
+function costCeil(total, what) { if (total > TX_COST_CEIL) { alertOnce("fee ceiling exceeded: tx cost", what, total, "wei > ceiling", TX_COST_CEIL); throw new Upstream("network fees are very high right now, try again later"); } }
+/** The L1 data fee a mined OP-stack receipt reports (receipt.l1Fee, hex or bigint); 0n elsewhere. */
+const l1FeeOfReceipt = rc => { try { return rc && rc.l1Fee != null ? BigInt(rc.l1Fee) : 0n; } catch { return 0n; } };
 // audit 1116 I-4: hash -> { n, t }: the nonce of OUR send, so a transaction the node dropped can be gap-filled. NOT capped by count (an evicted entry would skip the gap fill): an entry leaves when its
 // transaction is mined / proven gone, when the relayer's CONFIRMED nonce has passed it (pruneNonces, run by the sweep below), or after DEDUPE_MS. Growth is bounded by the daily gas budget.
 export const nonceOfHash = new Map(); export const noteNonce = (h, n) => nonceOfHash.set(h, { n, t: Date.now() });
@@ -606,7 +630,7 @@ async function watchTx(w) {
   const done = [...w.hashes].reverse().find(h => h.toLowerCase() === String(rc.transactionHash || "").toLowerCase()) || w.hashes[w.hashes.length - 1];
   if (rc.transactionHash && done.toLowerCase() !== rc.transactionHash.toLowerCase()) w.hashes.push(rc.transactionHash);
   clearUnsureOf(w);
-  const spent = rc.gasUsed * (rc.effectiveGasPrice || 0n); if (w.reserve !== null) adj(w.d0, spent - w.reserve);
+  const spent = rc.gasUsed * (rc.effectiveGasPrice || 0n) + l1FeeOfReceipt(rc); if (w.reserve !== null) adj(w.d0, spent - w.reserve);      // audit 1295 L-11: + the L1 data fee (Base)
   // audit 1087 M-1: откат НЕ возвращает лимит на адрес/плательщика (раньше возвращал -- можно было гонять откаты бесконечно за наш газ); возвращается только пропажа транзакции (выше)
   if (rc.status !== "success") log("reverted", w.tag, done); else { if (w.ukey) markUsed(w.ukey); log("mined", w.tag, done, "gas", formatEther(spent), "ETH"); }
   saveSoon();
@@ -770,13 +794,15 @@ export async function relay(b, ip, ctx = {}) {
     const bw = await pub.getBalance({ address: account.address });
     if (bw < MIN_BALANCE_WEI) { alertOnce("relayer balance low:", formatEther(bw), "ETH < threshold", formatEther(MIN_BALANCE_WEI)); throw new Refusal("relayer is out of gas funds, try again later", { honest: true, net: true }); }
     const calls = list.map(([tag, a, dst]) => [tag, [from, dst, a.value, a.validAfter, a.validBefore, a.nonce, a.v, a.r, a.s]]);
-    let gas = 0n; const lims = [];
+    let gas = 0n, l1 = 0n; const lims = [];
     for (const [, args] of calls) {
       const g = await pub.estimateContractGas({ address: TOKEN, abi, functionName: "transferWithAuthorization", args, account });
       gas += g; lims.push(g * GAS_PAD_PCT / 100n);                  // лимит газа явно: оценка узла бывает впритык (OOG на ecrecover)
+      l1 += await l1FeeOf(TOKEN, encodeFunctionData({ abi, functionName: "transferWithAuthorization", args }), g * GAS_PAD_PCT / 100n);   // audit 1295 L-11
     }
     const fees = await cachedFees();
-    const est = gas * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n);
+    const est = gas * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n) + l1;      // audit 1295 L-11: L2 gas + L1 data fee
+    costCeil(est, "withdraw");                                                                // audit 1295 L-11/L-12
     // резерв под бюджет суток СИНХРОННО (после последнего await): параллельные заявки видят уже зарезервированное
     if (st.gas + est > GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
     st.gas += est; reserve = est; saveSoon();
@@ -808,8 +834,7 @@ const HEX1 = /^0x[0-9a-fA-F]{2}$/, EPH = /^0x0[23][0-9a-fA-F]{64}$/;
 // StealthPay v4: эфемерный ключ схемы 1 (33 байта) ИЛИ блоб PQ = ephPub(33) || шифртекст ML-KEM-768 (1088) || заметка (0 или 17..272 байт).
 // Правило длины то же, что в StealthPay._fresh; подпись плательщика (paymentNonce) покрывает весь блоб, так что релеер не может его подменить.
 // Контракт v3 блоб отвергает (BadKey) ещё на eth_call/estimate, до газа.
-const PQ_KEY_LEN = 33 + 1088;
-export const validEph = h => { if (EPH.test(h)) return true; if (!/^0x0[23](?:[0-9a-fA-F]{2})+$/.test(h)) return false; const n = (h.length - 2) / 2; return n === PQ_KEY_LEN || (n >= PQ_KEY_LEN + 17 && n <= PQ_KEY_LEN + 272); };
+export const validEph = h => { if (EPH.test(h)) return true; if (!/^0x0[23](?:[0-9a-fA-F]{2})+$/.test(h)) return false; const n = (h.length - 2) / 2; return n === PQ_KEY_LEN || (n >= PQ_KEY_LEN + 17 && n <= PQ_KEY_LEN + PQ_MEMO_MAX); };
 const TRANSFER_TYPES = { TransferWithAuthorization: [{ name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" }] };
 const RECEIVE_TYPES = { ReceiveWithAuthorization: [{ name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" }, { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" }] };
 export const localPaymentNonce = (token, stealth, eph, tag, fee, feeTo) => keccak256(encodeAbiParameters(
@@ -882,7 +907,9 @@ export async function relayPay(b, ip, ctx = {}) {
     if (bw < MIN_BALANCE_WEI) { alertOnce("relayer balance low:", formatEther(bw), "ETH < threshold", formatEther(MIN_BALANCE_WEI)); throw new Refusal("relayer is out of gas funds, try again later", { honest: true, net: true }); }
     const call = { address: STEALTHPAY, abi: payAbi, functionName: "payWithAuthorization", args: [token, amount, stealth, eph, tag, fee, feeTo, auth] };
     const [g, fees] = await Promise.all([pub.estimateContractGas({ ...call, account }), cachedFees()]);   // estimateGas reverts iff the tx would revert
-    const est = g * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n);
+    const l1 = await l1FeeOf(STEALTHPAY, encodeFunctionData({ abi: payAbi, functionName: "payWithAuthorization", args: call.args }), g * GAS_PAD_PCT / 100n);   // audit 1295 L-11: the PQ blob makes this the largest part on Base
+    const est = g * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n) + l1;
+    costCeil(est, "pay");                                                                    // audit 1295 L-11/L-12: one payment never takes more than 1/CEIL_DAY_SHARE of the day's budget
     if (st.gas + est > GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
     st.gas += est; reserve = est; saveSoon();
     const hash = await sendAndTrack(call, g * GAS_PAD_PCT / 100n, reserve, from, "pay", () => pendingAuth.delete(dupKey), usedOf(from, nonce), ukOf(from, nonce), pinfo, d0);   // a vanished transaction (not a revert, audit 1087 M-1) returns the payer's count through pinfo (audit 1120 L-3)
