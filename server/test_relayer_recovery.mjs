@@ -50,6 +50,8 @@ function makeNode() {
         const data = p[0].data || p[0].input, sel = data.slice(0, 10);
         if (sel === "0x70a08231") return "0x" + (10n ** 12n).toString(16).padStart(64, "0");   // balanceOf
         if (sel === "0xe94a0102") return "0x" + "0".repeat(64);                                                                 // authorizationState: unused
+        if (sel === L1_SEL && c.l1NoData) return "0x";                                                                          // audit 1296 L-3: an address with no GasPriceOracle
+        if (sel === L1_SEL && c.l1Hang) await new Promise(r => setTimeout(r, c.l1Hang));
         if (sel === L1_SEL) { c.l1Reads = (c.l1Reads || 0) + 1; c.l1Arg = decodeFunctionData({ abi: L1_ABI, data }).args[0]; c.l1To = key(p[0].to); if (c.l1Fail) throw rpcErr("execution reverted"); return "0x" + BigInt(c.l1Fee || 0n).toString(16).padStart(64, "0"); }   // audit 1295 L-11: GasPriceOracle.getL1Fee(bytes)
         if (sel === "0xc497da8d") { c.usedReads = (c.usedReads || 0) + 1; return "0x" + (process.env.FAKE_STEALTH_USED === "1" || c.stealthUsed ? "1" : "0").padStart(64, "0"); }   // StealthPay.used(address)
         const d = decodeFunctionData({ abi: parseAbi(["function paymentNonce(address token, address stealthAddress, bytes ephemeralPubKey, bytes1 viewTag, uint256 fee, address feeRecipient) view returns (bytes32)"]), data });
@@ -78,7 +80,7 @@ function makeNode() {
       }
       case "eth_getTransactionReceipt": {
         const t = c.mined.get(p[0]); if (!t) return null;
-        return { ...(c.l1Fee !== undefined ? { l1Fee: hx(c.l1Fee) } : {}), transactionHash: t.hash, status: "0x1", gasUsed: hx(150_000), cumulativeGasUsed: hx(150_000), effectiveGasPrice: hx(t.eff), blockNumber: hx(t.block), blockHash: "0x" + "bb".repeat(32), transactionIndex: "0x0", from: t.from, to: t.to, logs: [], logsBloom: "0x" + "00".repeat(256), type: "0x2", contractAddress: null };
+        return { ...(c.l1Fee !== undefined && !c.receiptNoL1 ? { l1Fee: hx(c.l1Fee) } : {}), ...(c.opFee ? { operatorFeeScalar: hx(c.opFee), operatorFeeConstant: "0x0" } : {}), transactionHash: t.hash, status: "0x1", gasUsed: hx(150_000), cumulativeGasUsed: hx(150_000), effectiveGasPrice: hx(t.eff), blockNumber: hx(t.block), blockHash: "0x" + "bb".repeat(32), transactionIndex: "0x0", from: t.from, to: t.to, logs: [], logsBloom: "0x" + "00".repeat(256), type: "0x2", contractAddress: null };
       }
       default: throw rpcErr("method not supported by the fake node: " + method, -32601);
     }
@@ -102,7 +104,8 @@ async function payBody(R, amount = 2_000_000n, fee = 50_000n) {
 }
 async function child() {
   const mode = process.env.CHILD_MODE, R = await import("./relayer.mjs"), say = (k, v) => console.log("T:" + k + " " + JSON.stringify(v, (_, x) => typeof x === "bigint" ? x.toString() : x));
-  if (mode === "pay") { try { say("hash", await R.relayPay(await payBody(R), "1.1.1.1", {})); } catch (e) { say("error", { name: e.name, message: e.message }); } }
+  if (mode === "pay") { const ctx = {}; try { say("hash", await R.relayPay(await payBody(R), "1.1.1.1", ctx)); } catch (e) { say("error", { name: e.name, message: e.message, presend: !!e.presend, sendStarted: !!ctx.sendStarted }); } }
+  if (mode === "probe") { say("cfg", R.relayConfig()); say("probe", await R.probeL1()); }
   if (mode === "restart") say("reattached", R.reattachAll());
   if (mode === "wedge") { for (let i = 0; i < Number(process.env.WEDGE_CALLS || 4); i++) { say("unwedge", await R.unwedge().catch(e => "err " + e.message)); await sleep(Number(process.env.WEDGE_EVERY_MS || 700)); } }
   if (mode === "feepair") {
@@ -237,11 +240,12 @@ const priceOf = t => t.maxFeePerGas ?? t.gasPrice;
   node.srv.close(); }
 { // replacement refused by the daily budget (charged, not free), and the reserve is left untouched
   const node = makeNode(); await node.listen();
-  const e = env(node, "l2b", { STEALTH_RELAY_GAS_BUDGET_WEI: "300000000000000", STEALTH_RELAY_MAX_REPLACE: "2" });
+  const e = env(node, "l2b", { STEALTH_RELAY_GAS_BUDGET_WEI: "300000000000000", STEALTH_RELAY_MAX_TX_COST_WEI: "300000000000000", STEALTH_RELAY_MAX_REPLACE: "2" });   // 1296 L-4: the per-transaction ceiling no longer follows MAX_FEE_WEI; this scenario tests the DAILY budget
   const c = run(e, "pay", { LINGER_MS: "12000" }); const hash = (await c.wait("hash"))?.hash, err = !hash && (await c.wait("error"));
   node.baseFee = 6n * GWEI;
-  await waitFor(() => /ALERT stuck transaction not replaced: gas budget/.test(logOf(e)), 15000);
-  ok("L-2 a replacement that would take the day past the budget is refused (nothing re-sent, ALERT)", !!hash && node.sends.length === 1 && /ALERT stuck transaction not replaced: gas budget/.test(logOf(e)), JSON.stringify(err) + " sends " + node.sends.length + " " + logOf(e).slice(-300));
+  const RX = /ALERT stuck transaction not replaced: (gas budget|tx cost ceiling)/;      // 1296 L-1: the per-transaction ceiling (<= the daily budget) is now checked first; either refusal is the bound
+  await waitFor(() => RX.test(logOf(e)), 15000);
+  ok("L-2 a replacement that would take the day past the budget is refused (nothing re-sent, ALERT; 1296: by the per-transaction ceiling or the budget)", !!hash && node.sends.length === 1 && RX.test(logOf(e)), JSON.stringify(err) + " sends " + node.sends.length + " " + logOf(e).slice(-300));
   c.p.kill("SIGKILL"); node.srv.close(); }
 
 // ---- L-1: the collected-fee marker is durable together with the unsure record, BEFORE the fee is sent
@@ -479,5 +483,68 @@ for (const [name, hostile] of [["input", { input: EVIL }], ["target", { to: ATTA
   const cc = JSON.parse(fs.readFileSync(path.join(HERE, "chains.json"), "utf8"));
   ok("1295 L-11 chains.json: Base names the GasPriceOracle predeploy, Robinhood Chain none", key(cc.base.l1_fee_oracle) === ORACLE && !cc.rh.l1_fee_oracle);
   node.srv.close(); }
+
+// ---- audit 1296 L-1..L-5, L-7, I-1, I-3: relayer ceilings, oracle, receipts, replacements
+{ const node = makeNode(); await node.listen();
+  const imp = (extra) => spawnSync("node", ["--input-type=module", "-e", `const R = await import("${"file://" + path.join(HERE, "relayer.mjs")}"); console.log("CFG " + JSON.stringify(R.relayConfig(), (_, x) => typeof x === "bigint" ? x.toString() : x))`],
+    { encoding: "utf8", env: { ...process.env, STEALTH_ENV_ONLY: "1", STEALTH_CHAIN: "rh", STEALTH_RPC: node.url, STEALTHPAY: SP, RELAYER_KEY: KEY, STEALTH_RELAY_STATE: path.join(tmp, "imp" + (seq++) + ".json"), STEALTH_RELAY_LOG: path.join(tmp, "imp.log"), STEALTH_RELAY_PAY_FEE_MIN: "50000", STEALTH_RELAY_MAX_FEE_WEI: "", ...extra } });
+  const cfg = r => { const m = /^CFG (.*)$/m.exec(r.stdout); return m ? JSON.parse(m[1]) : null; };
+  const d0 = cfg(imp({ STEALTH_RELAY_GAS_BUDGET_WEI: "200000000000000" })), dr = cfg(imp({ STEALTH_RELAY_GAS_BUDGET_WEI: "10000000000000000" }));
+  ok("1296 L-5 the default PRICE ceiling is budget / 4 / 250000 again (0.2 gwei at 0.0002 ETH/day, 10 gwei at 0.01 ETH/day): classic flows are not refused earlier", d0 && d0.feeCeil === "200000000" && dr && dr.feeCeil === "10000000000", JSON.stringify([d0, dr]));
+  ok("1296 L-4 the per-transaction ceiling defaults to budget / 4 and does NOT follow an explicit MAX_FEE_WEI", d0.txCostCeil === "50000000000000" && cfg(imp({ STEALTH_RELAY_GAS_BUDGET_WEI: "200000000000000", STEALTH_RELAY_MAX_FEE_WEI: "200000000000" })).txCostCeil === "50000000000000");
+  const bad = v => imp({ STEALTH_RELAY_GAS_BUDGET_WEI: "200000000000000", STEALTH_RELAY_MAX_TX_COST_WEI: v });
+  ok("1296 L-4 MAX_TX_COST_WEI is validated: 5e13, 0, -1 and above the daily budget stop the start with a message; a valid value is taken",
+    ["5e13", "0", "-1", "200000000000001"].every(v => { const r = bad(v); return r.status === 1 && /STEALTH_RELAY_MAX_TX_COST_WEI must be/.test(r.stderr); }) && cfg(bad("40000000000000")).txCostCeil === "40000000000000");
+  ok("1296 L-4 MAX_FEE_WEI is validated the same way", (r => r.status === 1 && /STEALTH_RELAY_MAX_FEE_WEI must be a whole number/.test(r.stderr))(imp({ STEALTH_RELAY_MAX_FEE_WEI: "2e8" })));
+  const base = extra => imp({ STEALTH_CHAIN: "base", STEALTHPAY: "", ...extra });
+  const b1 = cfg(base({ STEALTH_RELAY_L1_ORACLE: "" })), b2 = cfg(base({ STEALTH_RELAY_L1_ORACLE: "off" })), b3 = cfg(base({ STEALTH_RELAY_L1_ORACLE: "0x" + "42".repeat(20) }));
+  ok("1296 L-3 an EMPTY STEALTH_RELAY_L1_ORACLE keeps the chains.json oracle on Base; only 'off' turns it off; an address overrides", b1 && key(b1.l1Oracle) === ORACLE && b2 && b2.l1Oracle === null && b2.l1Off === true && b3 && key(b3.l1Oracle) === "0x" + "42".repeat(20), JSON.stringify([b1, b2, b3]));
+  const src = fs.readFileSync(path.join(HERE, "relayer.mjs"), "utf8");
+  ok("1296 L-3 an OP-stack chain id without an oracle (and without 'off') stops the start", /const OP_STACK_IDS = new Set\(\[8453, 84532, 10, 11155420\]\);/.test(src) && /if \(OP_STACK_IDS\.has\(Number\(CC\.id\)\)\) \{ console\.error\("chain " \+ CC\.id \+ " is an OP-stack chain/.test(src));
+  ok("1296 L-1/I-3 replaceStuck: fresh L1 fee in the need, ceiling re-applied, budget check and charge together after the signature; fills add the L1 fee; submit never signs above the admission price",
+    /need = gas \* price \+ l1;/.test(src) && /if \(need > TX_COST_CEIL\)/.test(src) && src.indexOf("const rser = await account.signTransaction(rtx)") < src.indexOf("if (extra > 0n && st.gas + extra > GAS_BUDGET_WEI_PER_DAY)") && /const cost = 21000n \* \(tx\.maxFeePerGas \|\| tx\.gasPrice\) \+ l1;/.test(src)
+    && /if \(info\.fees && priceOf\(fees\) > priceOf\(info\.fees\)\) fees = info\.fees;/.test(src) && /pinfo\.fees = fees/.test(src) && /info = \{ fees, charge:/.test(src));
+  node.srv.close(); }
+{ // start-up probe: ok / zero / no GasPriceOracle / unreachable
+  const probe = async (set) => { const node = makeNode(); await node.listen(); set(node); const e = env(node, "pr" + (seq++), { STEALTH_RELAY_L1_ORACLE: ORACLE }); const c = run(e, "probe"); const v = await c.wait("probe"); await c.exit; node.srv.close(); return { v, log: logOf(e) }; };
+  const p1 = await probe(n => { n.l1Fee = 5n * 10n ** 11n; }), p2 = await probe(n => { n.l1Fee = 0n; }), p3 = await probe(n => { n.l1NoData = true; }), p4 = await probe(n => { n.l1Fail = true; });
+  ok("1296 L-3 start-up probe: logs the ceilings and the oracle, 'ok' with the sample fee", p1.v === "ok" && /fee ceilings: price/.test(p1.log) && /L1 fee oracle 0x4200.* ok, sample fee 500000000000 wei/i.test(p1.log), p1.log.slice(-400));
+  ok("1296 L-3 an oracle that returns 0 is an ALERT; one with no GasPriceOracle code is 'bad' (serve() exits); an unreachable one is an ALERT", p2.v === "zero" && /ALERT L1 fee oracle returns 0/.test(p2.log) && p3.v === "bad" && /ALERT L1 fee oracle .* is not a GasPriceOracle/.test(p3.log) && p4.v === "unreachable" && /ALERT L1 fee oracle unreachable at start/.test(p4.log), [p2.v, p3.v, p4.v].join());
+  const src = fs.readFileSync(path.join(HERE, "relayer.mjs"), "utf8");
+  ok("1296 L-3 serve() runs the probe after listen and exits on 'bad'", /if \(\(await probeL1\(\)\.catch\([^\n]*=== "bad"\) process\.exit\(1\);/.test(src)); }
+{ // the oracle read has its own deadline and raises an ALERT; the refusal is pre-send
+  const node = makeNode(); await node.listen(); node.l1Hang = 3000; node.l1Fee = 10n ** 12n;
+  const e = env(node, "l1hang", { STEALTH_RELAY_L1_ORACLE: ORACLE, STEALTH_RELAY_L1_DEADLINE_MS: "300" });
+  const t0 = Date.now(), c = run(e, "pay", { LINGER_MS: "200" }); const err = await c.wait("error"); await c.exit;
+  ok("1296 L-3 a hanging oracle read ends at its deadline: 503 (Upstream), marked pre-send, ALERT, nothing sent or charged", err && err.name === "Upstream" && err.presend === true && err.sendStarted === false && /no answer within 300 ms/.test(err.message) && /ALERT L1 fee oracle read failed/.test(logOf(e)) && node.sends.length === 0 && (stateOf(e)?.gas ?? "0") === "0" && Date.now() - t0 < 15000, JSON.stringify(err));
+  node.srv.close(); }
+{ // L-7: the cost-ceiling refusal is pre-send (HTTP: sent: false); per-cause alerts are not hidden by each other
+  const node = makeNode(); await node.listen(); node.l1Fee = 3n * 10n ** 17n;
+  const e = env(node, "l7", { STEALTH_RELAY_L1_ORACLE: ORACLE });
+  const c = run(e, "pay", { LINGER_MS: "200", PAY_EPH_LEN: "1393" }); const err = await c.wait("error"); await c.exit;
+  ok("1296 L-7 a tx-cost-ceiling refusal is marked pre-send (the HTTP answer becomes { error, sent: false } + Retry-After)", err && err.presend === true && err.sendStarted === false, JSON.stringify(err));
+  const src = fs.readFileSync(path.join(HERE, "relayer.mjs"), "utf8");
+  ok("1296 L-7 the handler answers sent: false only for a pre-send Upstream before any send started", /if \(e\.presend && !ctx\.sendStarted\) return send\(503, \{ error: msg, sent: false \}, \{ "Retry-After": "60" \}\);/.test(src) && (src.match(/ctx\.sendStarted = true/g) || []).length === 2);
+  ok("1296 L-4 alertOnce is throttled per cause (two different ALERTs within a minute both appear)", /const alertOnce = \(\.\.\.a\) => \{ const k = String\(a\[0\]\)/.test(src));
+  node.srv.close(); }
+{ // L-2 / I-1: a receipt without l1Fee on an L1-fee chain keeps the reserve (ALERT); a non-zero operator fee is an ALERT
+  const node = makeNode(); await node.listen(); node.mining = true; node.l1Fee = 4n * 10n ** 12n; node.receiptNoL1 = true; node.opFee = 7;
+  const e = env(node, "l2r", { STEALTH_RELAY_L1_ORACLE: ORACLE });
+  const c = run(e, "pay", { LINGER_MS: "2500", PAY_EPH_LEN: "1393" }); const hash = (await c.wait("hash"))?.hash; await c.exit;
+  const g = BigInt(stateOf(e)?.gas ?? 0), l2 = 150_000n * (GWEI + GWEI / 10n);
+  ok("1296 L-2 receipt without l1Fee while the oracle is set: the reserve is kept (not just L2 gas), ALERT", !!hash && g >= l2 + 4n * 10n ** 12n && /ALERT receipt without l1Fee on an L1-fee chain/.test(logOf(e)), String(g));
+  ok("1296 I-1 a receipt with a non-zero operator fee parameter raises an ALERT", /ALERT receipt carries a non-zero operator fee/.test(logOf(e)));
+  node.srv.close(); }
+{ // L-1: a replacement re-reads the L1 fee and is refused when its fresh total passes the per-transaction ceiling
+  const node = makeNode(); await node.listen(); node.l1Fee = 10n ** 12n;
+  const e = env(node, "l1rep", { STEALTH_RELAY_L1_ORACLE: ORACLE, STEALTH_RELAY_MAX_REPLACE: "2" });
+  const c = run(e, "pay", { LINGER_MS: "9000" }); const hash = (await c.wait("hash"))?.hash;
+  const reads0 = node.l1Reads; node.baseFee = 6n * GWEI; node.l1Fee = 3n * 10n ** 17n;
+  await waitFor(() => /ALERT stuck transaction not replaced: tx cost ceiling/.test(logOf(e)), 15000);
+  ok("1296 L-1 the replacement reads the L1 fee again and is refused above the per-transaction ceiling (nothing re-sent, ALERT)", !!hash && node.l1Reads > reads0 && node.sends.length === 1 && /ALERT stuck transaction not replaced: tx cost ceiling/.test(logOf(e)), String(node.l1Reads) + " sends " + node.sends.length + " " + logOf(e).slice(-300));
+  node.l1Fee = 10n ** 12n; node.mining = true;
+  await waitFor(() => node.sends.length >= 2 || /mined/.test(logOf(e)), 12000);
+  ok("1296 L-1 with a normal L1 fee the replacement goes out (L1 term included in its need)", node.sends.length >= 2 || /mined/.test(logOf(e)), "sends " + node.sends.length);
+  c.p.kill("SIGKILL"); node.srv.close(); }
 
 console.log(fails ? "\nFAILED " + fails + " of " + rows.length : "\nALL PASS " + rows.length); process.exit(fails ? 1 : 0);

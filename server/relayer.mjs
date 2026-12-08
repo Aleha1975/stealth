@@ -71,18 +71,36 @@ const GAS_BUDGET_WEI_PER_DAY = BigInt(E.STEALTH_RELAY_GAS_BUDGET_WEI || "2000000
 // audit 1295 L-12: the reference is sized for the PQ blob (StealthPay v4): the largest key is PQ_KEY_LEN + PQ_MEMO_MAX bytes, i.e. PQ_KEY_LEN + PQ_MEMO_MAX - 33 bytes more than the 33-byte key of
 // the 250k classic reference. Per extra byte: 16 gas of calldata (worst case, every byte non-zero) + up to 12 gas of execution (log data 8, copy and hash; measured: +12k for the 1393-byte blob in
 // test/StealthPayPQ.t.sol test_gas_v1_vs_pq), x1.25 pad -> 250000 + 1360 x 28 x 1.25 = 297600 gas. Base 0.0002 ETH/day -> ~0.168 gwei.
+// audit 1296 L-5: the PRICE ceiling goes back to the classic reference (budget / 4 / 250000: Base 0.2 gwei, RH 10 gwei), so classic flows, replacements and gap fills
+// are not refused earlier because of the PQ blob. The PQ size and the L1 data fee are bounded by TX_COST_CEIL (wei per transaction) below, which applies to every flow:
+// near the price ceiling the largest PQ payments are refused before classic ones (CEIL_REF_GAS at FEE_CEIL is above TX_COST_CEIL by design; logged at start).
 const PQ_KEY_LEN = 33 + 1088, PQ_MEMO_MAX = 272;
 const CEIL_REF_GAS_V1 = 250_000n, PQ_EXTRA_GAS = BigInt(PQ_KEY_LEN + PQ_MEMO_MAX - 33) * (16n + 12n) * 125n / 100n;
 const CEIL_REF_GAS = CEIL_REF_GAS_V1 + PQ_EXTRA_GAS, CEIL_DAY_SHARE = 4n;
-const FEE_CEIL = BigInt(E.STEALTH_RELAY_MAX_FEE_WEI || (GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE / CEIL_REF_GAS).toString());
+/** audit 1296 L-4: a wei amount from the environment: digits only, within [lo, hi]; anything else stops the start with a clear message (a "5e13" made BigInt throw in a restart loop). Empty -> def. */
+function weiEnv(name, def, lo = 1n, hi = null) {
+  const v = String(E[name] ?? "").trim(); if (v === "") return def;
+  if (!/^[0-9]{1,40}$/.test(v)) { console.error(name + " must be a whole number of wei (digits only), got " + JSON.stringify(v.slice(0, 40))); process.exit(1); }
+  const b = BigInt(v); if (b < lo || (hi !== null && b > hi)) { console.error(name + " must be between " + lo + " and " + (hi ?? "any") + " wei"); process.exit(1); }
+  return b;
+}
+const FEE_CEIL = weiEnv("STEALTH_RELAY_MAX_FEE_WEI", GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE / CEIL_REF_GAS_V1);
 if (FEE_CEIL <= 0n) { console.error("fee ceiling is 0: raise STEALTH_RELAY_GAS_BUDGET_WEI or set STEALTH_RELAY_MAX_FEE_WEI"); process.exit(1); }
 // audit 1295 L-11: on an OP-stack chain (Base) a transaction also pays an L1 data fee that grows with calldata (a PQ payment carries 1.1-1.4 KB). It is read from the GasPriceOracle predeploy
 // (getL1Fee over the serialized unsigned transaction, as viem's op-stack estimateL1Fee does), padded like the gas, and added to the estimate, the daily budget reserve and the receipt reconciliation
 // (receipt.l1Fee). chains.json "l1_fee_oracle" (Base: 0x420000000000000000000000000000000000000F); none on Robinhood Chain (Arbitrum Orbit charges L1 cost inside gasUsed). Override: STEALTH_RELAY_L1_ORACLE ("" = off).
-const L1_ORACLE = (() => { const v = String(E.STEALTH_RELAY_L1_ORACLE ?? CC.l1_fee_oracle ?? "").trim(); if (!v) return null; if (!/^0x[0-9a-fA-F]{40}$/.test(v)) { console.error("bad L1 fee oracle address (chains.json l1_fee_oracle / STEALTH_RELAY_L1_ORACLE)"); process.exit(1); } return getAddress(v); })();
-// audit 1295 L-11/L-12: hard ceiling on the TOTAL cost of one new transaction (padded L2 gas x price + padded L1 data fee), else 503 (nothing charged). Default: the cost of the reference transaction
-// at the ceiling price, i.e. 1/CEIL_DAY_SHARE of the daily budget with the default FEE_CEIL (an explicit STEALTH_RELAY_MAX_FEE_WEI above the default raises it with the price). Override: STEALTH_RELAY_MAX_TX_COST_WEI.
-const TX_COST_CEIL = BigInt(E.STEALTH_RELAY_MAX_TX_COST_WEI || (() => { const a = GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE, b = FEE_CEIL * CEIL_REF_GAS; return a > b ? a : b; })().toString());
+// audit 1296 L-3: an EMPTY override no longer turns the oracle off (`||`, not `??`); only the explicit word "off" does. On an OP-stack chain id (Base, Base Sepolia, OP) an oracle is required unless
+// it is switched off explicitly, so a chains.json without the key cannot silently drop the L1 fee. The effective value is logged at start and probed (probeL1).
+const OP_STACK_IDS = new Set([8453, 84532, 10, 11155420]);
+const L1_OFF = /^off$/i.test(String(E.STEALTH_RELAY_L1_ORACLE || "").trim());
+const L1_ORACLE = (() => { if (L1_OFF) return null; const v = String(E.STEALTH_RELAY_L1_ORACLE || CC.l1_fee_oracle || "").trim();
+  if (!v) { if (OP_STACK_IDS.has(Number(CC.id))) { console.error("chain " + CC.id + " is an OP-stack chain: set chains.json l1_fee_oracle (or STEALTH_RELAY_L1_ORACLE), or STEALTH_RELAY_L1_ORACLE=off to run without the L1 data fee"); process.exit(1); } return null; }
+  if (!/^0x[0-9a-fA-F]{40}$/.test(v)) { console.error("bad L1 fee oracle address (chains.json l1_fee_oracle / STEALTH_RELAY_L1_ORACLE)"); process.exit(1); } return getAddress(v); })();
+const L1_DEADLINE_MS = Number(E.STEALTH_RELAY_L1_DEADLINE_MS || 8000);          // audit 1296 L-3: the oracle read has its own short deadline (the request holds a lock, a token and a slot meanwhile)
+// audit 1295 L-11/L-12, 1296 L-4: ceiling on the ESTIMATED total cost of one transaction at admission (padded L2 gas x price + padded L1 data fee), else 503 (nothing charged). It is applied to new sends
+// and re-applied to every replacement; the L1 part can still move between admission and inclusion (the receipt is reconciled). Default 1/CEIL_DAY_SHARE of the daily budget, independent of
+// STEALTH_RELAY_MAX_FEE_WEI. Override: STEALTH_RELAY_MAX_TX_COST_WEI, validated to 1 .. daily budget.
+const TX_COST_CEIL = weiEnv("STEALTH_RELAY_MAX_TX_COST_WEI", GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE, 1n, GAS_BUDGET_WEI_PER_DAY);
 const MIN_VALUE = BigInt(E.STEALTH_RELAY_MIN_USDC || "100000");                                  // $0.10 (токен 6 знаков на обеих цепях)
 const FEE_MIN = BigInt(E.STEALTH_RELAY_FEE_MIN || "0");                                          // 0 = комиссия выключена
 // audit 1160 L-3: the withdraw fee is a product decision (off today: the address already paid a StealthPay deposit fee to become "known"). An operator who turns it on as policy can make the relayer refuse to run without it.
@@ -288,7 +306,9 @@ const rpcBucket = makeTokenBucket({ cap: RPC_BURST, refillMs: RPC_REFILL_MS, max
 const signerLimited = () => Object.assign(new Refusal("too many failed requests from this address, try again later", { honest: true }), { http429: true });
 let nonceLock = Promise.resolve();
 let lastAlert = 0, lastLockAlert = 0;
-const alertOnce = (...a) => { if (Date.now() - lastAlert > 60000) { lastAlert = Date.now(); log("ALERT", ...a); } };
+// audit 1296 L-4: throttled per cause (the first argument), so a per-request ceiling alert cannot hide "balance low" or another cause for a minute
+const lastAlerts = new Map();
+const alertOnce = (...a) => { const k = String(a[0]).slice(0, 80), t = lastAlerts.get(k) || 0; if (Date.now() - t > 60000) { lastAlerts.set(k, Date.now()); if (lastAlerts.size > 500) lastAlerts.clear(); lastAlert = Date.now(); log("ALERT", ...a); } };
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 
 // audit 1130 M-1: `definite: true` in a 400 is a PROMISE that this request was refused by offline validation, before any state was read or anything could be broadcast, and that
@@ -315,23 +335,51 @@ async function marketFees() {
 }
 const priceOf = f => f.maxFeePerGas || f.gasPrice || 0n;
 // audit 1160 L-2: the fees every NEW transaction is signed with. Above the ceiling nothing is signed (503, nothing charged to anyone).
+/** audit 1296 L-7: an Upstream raised BEFORE anything is sent (fee ceiling, L1 oracle): the HTTP answer says `sent: false` when no send of the request had started. */
+const presend = e => Object.assign(e, { presend: true });
 async function cachedFees() {
   const f = await marketFees();
-  if (priceOf(f) > FEE_CEIL) { alertOnce("fee ceiling exceeded: market", priceOf(f), "wei > ceiling", FEE_CEIL); throw new Upstream("network fees are very high right now, try again later"); }
+  if (priceOf(f) > FEE_CEIL) { alertOnce("fee ceiling exceeded: market", priceOf(f), "wei > ceiling", FEE_CEIL); throw presend(new Upstream("network fees are very high right now, try again later")); }
   return f;
 }
 const l1Abi = parseAbi(["function getL1Fee(bytes _data) view returns (uint256)"]);
 /** audit 1295 L-11: padded L1 data fee (wei) of a transaction to `to` with `data` and gas limit `gas`; 0n where the chain has no oracle. A failed read is Upstream (503, nothing charged), never the payer's fault. */
+// The unsigned serialization is what GasPriceOracle.getL1Fee expects; the oracle adds its own allowance for the signature (Fjord: FastLZ size + 68 bytes, 100-byte minimum; audit 1296 I-6, an
+// assumption from the OP-stack documentation). nonce 0 instead of the real nonce is a few bytes shorter at most, far inside the 25% pad. Price movement of L1 base fee / blob fee before
+// inclusion is the real exposure of the pad (reconciled at the receipt).
+async function l1Raw(to, data, gas) {
+  const ser = serializeTransaction({ type: "eip1559", chainId: CC.id, nonce: Math.max(0, localNonce ?? 0), gas, maxFeePerGas: FEE_CEIL, maxPriorityFeePerGas: FEE_CEIL, to, value: 0n, data });   // the size the sequencer will see (signature aside)
+  let timer; const late = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("no answer within " + L1_DEADLINE_MS + " ms")), L1_DEADLINE_MS); });
+  try { return BigInt(await Promise.race([pub.readContract({ address: L1_ORACLE, abi: l1Abi, functionName: "getL1Fee", args: [ser] }), late])); } finally { clearTimeout(timer); }
+}
 export async function l1FeeOf(to, data, gas) {
   if (!L1_ORACLE) return 0n;
-  const ser = serializeTransaction({ type: "eip1559", chainId: CC.id, nonce: Math.max(0, localNonce ?? 0), gas, maxFeePerGas: FEE_CEIL, maxPriorityFeePerGas: FEE_CEIL, to, value: 0n, data });   // the size the sequencer will see (signature aside)
-  let f; try { f = await pub.readContract({ address: L1_ORACLE, abi: l1Abi, functionName: "getL1Fee", args: [ser] }); } catch (e) { throw new Upstream("L1 fee oracle unavailable: " + String(e && (e.shortMessage || e.message) || e).slice(0, 60)); }
-  return BigInt(f) * GAS_PAD_PCT / 100n;
+  let f; try { f = await l1Raw(to, data, gas); }
+  catch (e) { const m = String(e && (e.shortMessage || e.message) || e).slice(0, 60); alertOnce("L1 fee oracle read failed", m); throw presend(new Upstream("L1 fee oracle unavailable: " + m)); }   // audit 1296 L-3: ALERT, not only a rate-limited log line
+  return f * GAS_PAD_PCT / 100n;
 }
+/** audit 1296 L-3: at start, read the oracle once with a sample transaction. A decode failure / no data (wrong address, no contract) stops the start; zero or an unreachable oracle is an ALERT. */
+export async function probeL1() {
+  log("fee ceilings: price", FEE_CEIL.toString(), "wei/gas; per-transaction cost", TX_COST_CEIL.toString(), "wei; L1 fee oracle", L1_ORACLE || (L1_OFF ? "off (explicit)" : "none on this chain"));
+  if (FEE_CEIL * CEIL_REF_GAS > TX_COST_CEIL) log("note: at the price ceiling the largest PQ payment (" + CEIL_REF_GAS + " gas) costs more than the per-transaction ceiling: such payments are refused before classic ones (audit 1296 L-5)");
+  if (!L1_ORACLE) return "off";
+  let f; try { f = await l1Raw(TOKEN, encodeFunctionData({ abi, functionName: "transferWithAuthorization", args: [account.address, account.address, 1n, 0n, 1n, "0x" + "11".repeat(32), 27, "0x" + "22".repeat(32), "0x" + "33".repeat(32)] }), 120_000n); }
+  catch (e) {
+    const m = String(e && (e.shortMessage || e.message) || e);
+    if (/returned no data|ZeroData|decode|not a contract|does not have the function/i.test(m + " " + (e && e.name))) { log("ALERT L1 fee oracle", L1_ORACLE, "is not a GasPriceOracle:", m.slice(0, 100)); return "bad"; }
+    alertOnce("L1 fee oracle unreachable at start", L1_ORACLE, m.slice(0, 80)); return "unreachable";
+  }
+  if (f === 0n) { alertOnce("L1 fee oracle returns 0 for a sample transaction", L1_ORACLE); return "zero"; }
+  log("L1 fee oracle", L1_ORACLE, "ok, sample fee", f.toString(), "wei"); return "ok";
+}
+/** The effective ceilings and oracle (tests, start-up log). */
+export const relayConfig = () => ({ feeCeil: FEE_CEIL, txCostCeil: TX_COST_CEIL, l1Oracle: L1_ORACLE, l1Off: L1_OFF });
 /** audit 1295 L-11/L-12: refuse (503, nothing charged) a transaction whose padded total cost is above TX_COST_CEIL. */
-function costCeil(total, what) { if (total > TX_COST_CEIL) { alertOnce("fee ceiling exceeded: tx cost", what, total, "wei > ceiling", TX_COST_CEIL); throw new Upstream("network fees are very high right now, try again later"); } }
-/** The L1 data fee a mined OP-stack receipt reports (receipt.l1Fee, hex or bigint); 0n elsewhere. */
-const l1FeeOfReceipt = rc => { try { return rc && rc.l1Fee != null ? BigInt(rc.l1Fee) : 0n; } catch { return 0n; } };
+function costCeil(total, what) { if (total > TX_COST_CEIL) { alertOnce("fee ceiling exceeded: tx cost", what, total, "wei > ceiling", TX_COST_CEIL); throw presend(new Upstream("network fees are very high right now, try again later")); } }
+/** The L1 data fee a mined OP-stack receipt reports (receipt.l1Fee, hex or bigint); null when absent or unparsable (audit 1296 L-2: not the same as zero). */
+const l1FeeOfReceipt = rc => { try { return rc && rc.l1Fee != null ? BigInt(rc.l1Fee) : null; } catch { return null; } };
+/** audit 1296 I-1: the OP-stack operator fee (Isthmus) is not modelled; a receipt that shows a non-zero parameter raises an ALERT. */
+const operatorFeeOf = rc => { let n = 0n; for (const k of ["operatorFeeScalar", "operatorFeeConstant"]) { try { if (rc && rc[k] != null) n += BigInt(rc[k]); } catch {} } return n; };
 // audit 1116 I-4: hash -> { n, t }: the nonce of OUR send, so a transaction the node dropped can be gap-filled. NOT capped by count (an evicted entry would skip the gap fill): an entry leaves when its
 // transaction is mined / proven gone, when the relayer's CONFIRMED nonce has passed it (pruneNonces, run by the sweep below), or after DEDUPE_MS. Growth is bounded by the daily gas budget.
 export const nonceOfHash = new Map(); export const noteNonce = (h, n) => nonceOfHash.set(h, { n, t: Date.now() });
@@ -354,10 +402,11 @@ const maxB = (a, b) => (a > b ? a : b), minB = (a, b) => (a < b ? a : b);
 // at most ~2% of the budget each, so that headroom is the hard stop.
 async function fillNonce(n, ctl, bumps = 0) {
   const f = await cachedFees();
+  const l1 = await l1FeeOf(account.address, "0x", 21000n);         // audit 1296 L-1: a fill pays the L1 data fee too (charged here; fills have no receipt reconciliation, so this padded estimate stays)
   roll();                                                  // audit 1164 L-3: a fill is checked against, and charged to, the CURRENT day (the day of the send it unblocks is over: its reserve is not this fill's)
   const up = (x) => { for (let i = 0; i <= bumps; i++) x = upFee(x); return minB(x, FEE_CEIL); };
   const tx = { chainId: CC.id, nonce: n, gas: 21000n, to: account.address, value: 0n, ...(f.maxFeePerGas ? { type: "eip1559", maxFeePerGas: up(f.maxFeePerGas), maxPriorityFeePerGas: minB(up(f.maxPriorityFeePerGas || 0n), up(f.maxFeePerGas)) } : { type: "legacy", gasPrice: up(f.gasPrice) }) };
-  const cost = 21000n * (tx.maxFeePerGas || tx.gasPrice);
+  const cost = 21000n * (tx.maxFeePerGas || tx.gasPrice) + l1;
   if (st.gas + cost > GAS_BUDGET_WEI_PER_DAY + GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE) { alertOnce("nonce gap fill failed: gas budget and unblocking headroom spent, nonce", n); return false; }
   const ser = await account.signTransaction(tx), h = keccak256(ser);
   if (ctl.dead) return false;
@@ -453,7 +502,8 @@ async function submit(call, gasLimit, used, retried = false, prevHash = null, uk
   }
   if (ukey && !unsure.has(ukey) && unsure.size >= UNSURE_MAX) { alertOnce("unsure table full:", unsure.size); throw new Upstream("relayer is catching up on earlier sends, try again shortly"); }   // audit 1116 L-4
   try {
-    const fees = await cachedFees();
+    let fees = await cachedFees();
+    if (info.fees && priceOf(fees) > priceOf(info.fees)) fees = info.fees;              // audit 1296 L-1: never signed above the price the reserve was computed with (a second fee read could be higher)
     await syncNonce(ctl);                                                               // audit 1120 M-2: every holder reconciles with the node's pending count first
     if (localNonce === null) throw new Upstream("relayer busy, try again shortly");     // audit 1113 L-2: never sign with a nonce another holder just reset
     const tx = { chainId: CC.id, nonce: localNonce, gas: gasLimit, to: call.address, value: 0n, data: encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args }),
@@ -575,15 +625,20 @@ async function replaceStuck(w, hash) {
   const fees = await replacementFees(tx);
   if (!fees) { alertOnce("stuck transaction not replaced: fee ceiling, send", w.tag, hash); return null; }
   const gas = BigInt(pl.gas);
-  const price = fees.maxFeePerGas || fees.gasPrice, need = gas * price, rolled = st.day !== w.d0;
-  let extra = 0n;
-  if (rolled) extra = need;                                                    // the old day's reserve belongs to that day: this replacement is charged to (and reconciled on) today
-  else if (w.reserve !== null && need > w.reserve) extra = need - w.reserve;
-  if (extra > 0n && st.gas + extra > GAS_BUDGET_WEI_PER_DAY) { alertOnce("stuck transaction not replaced: gas budget, send", w.tag, hash); return null; }
+  // audit 1296 L-1: like with like: w.reserve holds L2 + padded L1, so the need of the replacement is L2 at the new price + a FRESH padded L1 fee; the per-transaction ceiling is re-applied
+  let l1 = 0n; try { l1 = await l1FeeOf(getAddress(pl.to), pl.data, gas); } catch { alertOnce("stuck transaction not replaced: L1 fee oracle, send", w.tag, hash); return null; }
+  const price = fees.maxFeePerGas || fees.gasPrice, need = gas * price + l1;
+  if (need > TX_COST_CEIL) { alertOnce("stuck transaction not replaced: tx cost ceiling, send", w.tag, hash, need, "wei > ceiling", TX_COST_CEIL); return null; }
   log("stuck", w.tag, hash, "nonce", nonce, "-> replacing at max fee", price.toString());
   const rtx = { chainId: CC.id, nonce, gas, to: getAddress(pl.to), value: 0n, data: pl.data, ...(fees.maxFeePerGas ? { type: "eip1559", ...fees } : { type: "legacy", ...fees }) };
   if (![TOKEN, ...SP_ALL].includes(rtx.to) || rtx.value !== 0n || rtx.nonce !== nonce || (w.ukey && unsure.get(w.ukey) && unsure.get(w.ukey).nonce !== nonce)) throw new Error("replacement failed its own checks, not signed");
   const rser = await account.signTransaction(rtx), h2 = keccak256(rser);
+  // audit 1296 I-3: the budget check and the charge now sit together AFTER the signature (no await between them), so two replacements cannot both pass the check before either is charged
+  roll(); const rolled = st.day !== w.d0;
+  let extra = 0n;
+  if (rolled) extra = need;                                                    // the old day's reserve belongs to that day: this replacement is charged to (and reconciled on) today
+  else if (w.reserve !== null && need > w.reserve) extra = need - w.reserve;
+  if (extra > 0n && st.gas + extra > GAS_BUDGET_WEI_PER_DAY) { alertOnce("stuck transaction not replaced: gas budget, send", w.tag, hash); return null; }
   const x = w.ukey && unsure.get(w.ukey), keep = { reserve: w.reserve, d0: w.d0 };
   if (extra > 0n) { if (rolled) { w.d0 = st.day; w.reserve = 0n; } st.gas += extra; w.reserve = (w.reserve ?? 0n) + extra; }   // synchronous with the budget check above (no await in between)
   const undo = () => { if (extra > 0n) { if (st.day === w.d0) adj(w.d0, -extra); w.reserve = keep.reserve; w.d0 = keep.d0; } };
@@ -630,7 +685,10 @@ async function watchTx(w) {
   const done = [...w.hashes].reverse().find(h => h.toLowerCase() === String(rc.transactionHash || "").toLowerCase()) || w.hashes[w.hashes.length - 1];
   if (rc.transactionHash && done.toLowerCase() !== rc.transactionHash.toLowerCase()) w.hashes.push(rc.transactionHash);
   clearUnsureOf(w);
-  const spent = rc.gasUsed * (rc.effectiveGasPrice || 0n) + l1FeeOfReceipt(rc); if (w.reserve !== null) adj(w.d0, spent - w.reserve);      // audit 1295 L-11: + the L1 data fee (Base)
+  const l1r = l1FeeOfReceipt(rc); let spent = rc.gasUsed * (rc.effectiveGasPrice || 0n) + (l1r ?? 0n);      // audit 1295 L-11: + the L1 data fee (Base)
+  if (L1_ORACLE && l1r === null) { alertOnce("receipt without l1Fee on an L1-fee chain: the reserve is kept", w.tag, done); if (w.reserve !== null && w.reserve > spent) spent = w.reserve; }   // audit 1296 L-2: absent != zero
+  if (operatorFeeOf(rc) > 0n) alertOnce("receipt carries a non-zero operator fee (not in the budget)", w.tag, done);      // audit 1296 I-1
+  if (w.reserve !== null) adj(w.d0, spent - w.reserve);
   // audit 1087 M-1: откат НЕ возвращает лимит на адрес/плательщика (раньше возвращал -- можно было гонять откаты бесконечно за наш газ); возвращается только пропажа транзакции (выше)
   if (rc.status !== "success") log("reverted", w.tag, done); else { if (w.ukey) markUsed(w.ukey); log("mined", w.tag, done, "gas", formatEther(spent), "ETH"); }
   saveSoon();
@@ -802,15 +860,16 @@ export async function relay(b, ip, ctx = {}) {
     }
     const fees = await cachedFees();
     const est = gas * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n) + l1;      // audit 1295 L-11: L2 gas + L1 data fee
-    costCeil(est, "withdraw");                                                                // audit 1295 L-11/L-12
+    costCeil(est, "withdraw");                                                                // audit 1295 L-11/L-12 (an estimate at admission, audit 1296 L-1)
     // резерв под бюджет суток СИНХРОННО (после последнего await): параллельные заявки видят уже зарезервированное
     if (st.gas + est > GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
     st.gas += est; reserve = est; saveSoon();
+    ctx.sendStarted = true;                                                                   // audit 1296 L-7: from here an Upstream may follow a send
     const n = BigInt(calls.length); let left = reserve;
     for (let i = 0; i < calls.length; i++) {                 // комиссия первой; резерв делится поровну между транзакциями
       const [tag, args] = calls[i]; const part = i === calls.length - 1 ? left : reserve / n; left -= part;
       const last = i === calls.length - 1;       // освободить запись о подписи, когда смайнена (или потеряна) последняя транзакция
-      const uk = ukOf(from, args[5]), info = { charge: tag === "main" ? { map: () => st.perFrom, key: from, name: "perFrom" } : null };
+      const uk = ukOf(from, args[5]), info = { fees, charge: tag === "main" ? { map: () => st.perFrom, key: from, name: "perFrom" } : null };      // 1296 L-1: fees = the price the reserve used
       if (tag === "fee") { info.sign = (h) => { feePaid.set(uk, { h, t: Date.now(), main: main.nonce }); capMap(feePaid, 2000); }; info.unsign = (h) => { const f = feePaid.get(uk); if (f && f.h === h) feePaid.delete(uk); }; }   // audit 1160 L-1: the collected-fee marker goes into the SAME durable write as the unsure record, BEFORE the fee is sent
       try { hashes[tag] = await sendAndTrack(TRANSFER_CALL(args), lims[i], part, from, tag, last ? () => pendingAuth.delete(dupKey) : undefined, usedOf(from, args[5]), uk, info, d0); }
       catch (e) { if (info.keepReserve) used += part; if (sent) log("ALERT fee sent but main failed", from, String(e).slice(0, 80)); throw e; }
@@ -909,9 +968,9 @@ export async function relayPay(b, ip, ctx = {}) {
     const [g, fees] = await Promise.all([pub.estimateContractGas({ ...call, account }), cachedFees()]);   // estimateGas reverts iff the tx would revert
     const l1 = await l1FeeOf(STEALTHPAY, encodeFunctionData({ abi: payAbi, functionName: "payWithAuthorization", args: call.args }), g * GAS_PAD_PCT / 100n);   // audit 1295 L-11: the PQ blob makes this the largest part on Base
     const est = g * GAS_PAD_PCT / 100n * (fees.maxFeePerGas || fees.gasPrice || 0n) + l1;
-    costCeil(est, "pay");                                                                    // audit 1295 L-11/L-12: one payment never takes more than 1/CEIL_DAY_SHARE of the day's budget
+    costCeil(est, "pay");                                                                    // audit 1295 L-11/L-12, 1296 L-1: the ESTIMATE of one payment at admission is at most TX_COST_CEIL (the L1 part can move before inclusion)
     if (st.gas + est > GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
-    st.gas += est; reserve = est; saveSoon();
+    st.gas += est; reserve = est; saveSoon(); pinfo.fees = fees; ctx.sendStarted = true;      // audit 1296 L-1 (sign at most at this price), L-7
     const hash = await sendAndTrack(call, g * GAS_PAD_PCT / 100n, reserve, from, "pay", () => pendingAuth.delete(dupKey), usedOf(from, nonce), ukOf(from, nonce), pinfo, d0);   // a vanished transaction (not a revert, audit 1087 M-1) returns the payer's count through pinfo (audit 1120 L-3)
     sent = true; saveSoon(); dedupeSet(dupKey, { hash });   // audit 1113 M-1: the daily counters are charged only for a transaction the relayer actually sent
     log("relay-pay", from, "->", stealth, (Number(amount) / 1e6).toFixed(6), CC.token_symbol, "fee", (Number(fee) / 1e6).toFixed(6), hash, "ip", ip);
@@ -949,7 +1008,7 @@ function serve() {
   reattachAll();                                                                       // audit 1160 M-1: watchers for every unconfirmed send of the previous run
   setInterval(() => unwedge().catch(e => log("wedge check error", String(e).slice(0, 80))), Math.min(60_000, Math.max(1000, WEDGE_S * 500))).unref();
   http.createServer((req, res) => {
-    const send = (code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": Buffer.byteLength(s) }); res.end(s); };
+    const send = (code, obj, extra = {}) => { const s = JSON.stringify(obj); res.writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store", "Content-Length": Buffer.byteLength(s), ...extra }); res.end(s); };
     // audit 1087 L-5: route by the parsed pathname (never by a substring of the raw URL with its query string); POSTs take no query at all
     let u; try { u = new URL(req.url, "http://x"); } catch { return send(400, { error: "bad url" }); }
     const route = u.pathname.replace(/\/+$/, "").match(/^(?:\/stealth-api)?\/relay(\/(?:stats|screen|status|pay|sanctions-list))?$/);   // audit 1099 I-5: anchored at the front
@@ -982,6 +1041,7 @@ function serve() {
         const msg = String(e && (e.shortMessage || e.message) || e).slice(0, 160);
         if (e instanceof Upstream) {                           // audit 1107 M-1: RPC / indexer trouble: 503, no failure budget consumed (an outage must not lock honest users out)
           const t = refusedLines.take(); if (t.log) log("upstream trouble", ipk, JSON.stringify(msg));
+          if (e.presend && !ctx.sendStarted) return send(503, { error: msg, sent: false }, { "Retry-After": "60" });   // audit 1296 L-7: refused before anything was sent (fee ceiling, L1 oracle)
           return send(503, { error: "network busy, try again shortly" });
         }
         if (e && e.http429) return send(429, { error: e.message });          // audit 1116 M-2: this SIGNER is over its own failure budget (nothing else is charged)
@@ -997,6 +1057,7 @@ function serve() {
     });
   }).listen(Number(E.STEALTH_RELAY_PORT || 3874), "127.0.0.1", async () => {
     log("stealth relayer", CHAIN, "on", E.STEALTH_RELAY_PORT || 3874, "as", account.address, "balance", formatEther(await pub.getBalance({ address: account.address })), "ETH");
+    if ((await probeL1().catch(e => { log("ALERT L1 fee oracle probe error", String(e).slice(0, 80)); return "err"; })) === "bad") process.exit(1);      // audit 1296 L-3
   });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) serve();
