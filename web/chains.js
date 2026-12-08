@@ -69,6 +69,20 @@ export function pqPayNote(version, chain) {
   if (version === 1 && chain && chain.pq) return "Tip: this was an older link; a new link from the receiver makes payments quantum-private.";
   return "";
 }
+/** audit 1296 L-8: the scheme a link of `version` will be paid with on `chain`, shown BEFORE the signature (under the "to" field, in the
+ *  confirmation text and in the hint at the wallet prompt), not only after payment. */
+export function pqSchemeNote(version, chain) {
+  const name = (chain && chain.name) || "this chain";
+  if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme).";
+  if (version === 2) return "Classic scheme: quantum-private payments are not enabled on " + name + " yet.";
+  if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
+  return "Classic scheme.";
+}
+/** audit 1296 L-9: the chain key of a prefixed link (st:, st2:, st3:) that this page does not know, else null. Such a link is refused, never paid on the page's own chain. */
+export function unknownChainOfMeta(s) {
+  const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
+  return m && !CHAINS[m[1]] ? m[1] : null;
+}
 /** Chain a meta-address was made for (st:<key>:0x... or st2:<key>:...), or null if it has no prefix / unknown prefix. */
 export function chainOfMeta(s) {
   const m = String(s).trim().match(/^st2?:([a-z0-9]+):/);

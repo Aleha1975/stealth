@@ -217,7 +217,7 @@ const PRIV = new Uint8Array(32).fill(9), ACC = addressFromPriv(PRIV), A2 = "0x" 
   t("1121 L-2: 'authorization already used' is followed on chain (txOfLogs) and never clears the guard; only a 400/403/429 JSON refusal clears it",
     /PW\.relayOutcome\(r, d\)/.test(wdSrc) && /if \(ans\.kind === "error"\) \{ if \(ans\.definite\) pendingWd\.delete/.test(wdSrc) && /if \(ans\.kind === "used"\) d\.hash = await txOfLogs/.test(wdSrc) && !/if \(d\.error\) pendingWd\.delete/.test(wdSrc) && /authorization already used/i.test(fs.readFileSync(new URL("../web/private-withdraw.js", import.meta.url), "utf8")));
   const rp = fs.readFileSync(new URL("../web/relay-post.js", import.meta.url), "utf8");
-  t("1121 I-2: a busy/503 final message no longer says 'Nothing was sent'", !/Nothing was sent/.test(rp) && /may be out/.test(rp));
+  t("1121 I-2: a busy/503 final message no longer says 'Nothing was sent' (1296 L-7: only notSentMessage, used only for an explicit sent: false)", (rp.match(/Nothing was sent/g) || []).length === 1 && /export function notSentMessage[^\n]*\n  return "Nothing was sent: /.test(rp) && /may be out/.test(rp));
   t("1122 L-3: a SUCCESS return hides the card only after a hopSummary shows nothing left (shielded included)", /left && !HM\.holdsZec\(left\)\) await hideHop/.test(src)); }
   t("fast route: an UNKNOWN part keeps the pendingWd guard after a reload", /if \(!rec\.parts\.some\(p => p\.state === "UNKNOWN"\)\) pendingWd\.delete\(k\)/.test(fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8")));
 // ---- audit 1125 (round 6)
@@ -983,4 +983,19 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   t("1296 M-4: a cursor of other keys is not used (fresh scan from 0)", r3 && calls[0] === 0 && r3.mine.length === 10);
   const st4 = { cur: null }, r4 = await mk(K, A, C, async () => ({ rows: [{ id: 1, scheme: 1 }], next: 1, chain: "rh" }), CR.retryable, CR.annAnswerProblem, 5001297, async () => ({ ok: false }), "", () => undefined, null, () => {}, st4);
   t("1296 L-6: an answer for another chain stops the scan (no rows taken from it)", r4 === null && /another chain/.test(st4.err.message)); }
+// audit 1296 L-7/L-8/L-9: pre-send refusals, scheme note before the signature, unknown chains
+{ const RP = await import("../web/relay-post.js"), CHm = await import("../web/chains.js"), app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8"), html = fs.readFileSync(new URL("../web/app.html", import.meta.url), "utf8");
+  const mk = answers => { let i = 0; return async () => { const a = answers[Math.min(i++, answers.length - 1)]; return { ok: a.s === 200, status: a.s, json: async () => a.body ?? null }; }; };
+  const vu = Math.floor(new Date(2026, 11, 8, 14, 5).getTime() / 1000);
+  const e1 = await RP.postRelay(mk([{ s: 503, body: { error: "network fees are very high right now, try again later", sent: false } }]), "u", {}, { sleep: async () => {}, delays: [1, 1], validUntil: vu }).then(() => null, e => e.message);
+  t("1296 L-7: a 503 with sent: false ends with 'Nothing was sent' and the signature's expiry, not 'a transaction may be out'", /^Nothing was sent: network fees are very high right now, try again later\./.test(e1) && /valid until 14:05/.test(e1) && !/may be out/.test(e1), e1);
+  const e2 = await RP.postRelay(mk([{ s: 503, body: { error: "network busy, try again shortly" } }]), "u", {}, { sleep: async () => {}, delays: [1], validUntil: vu }).then(() => null, e => e.message);
+  t("1296 L-7: a 503 without sent: false keeps the cautious message", /may be out/.test(e2) && !/Nothing was sent/.test(e2));
+  const r3 = await RP.postRelay(mk([{ s: 503, body: { error: "x", sent: false } }, { s: 200, body: { hash: "0x1" } }]), "u", {}, { sleep: async () => {}, delays: [1, 1] });
+  t("1296 L-7: a pre-send refusal is still retried (the condition may pass)", r3.d.hash === "0x1");
+  t("1296 L-7: gasless payment authorizations live 15 min (was 1 h) and the expiry is passed to postRelay", /const PAY_VALID_S = 900;/.test(app) && /\+ PAY_VALID_S;/.test(app) && /validUntil: validBefore \}\);/.test(app));
+  t("1296 L-8: scheme note per link version and chain", /Quantum-private/.test(CHm.pqSchemeNote(2, CHAINS.base)) && /Classic scheme: quantum-private payments are not enabled on Robinhood Chain/.test(CHm.pqSchemeNote(2, CHAINS.rh)) && /older \(v1\) link/.test(CHm.pqSchemeNote(1, CHAINS.base)) && CHm.pqSchemeNote(1, CHAINS.rh) === "Classic scheme." && !/quantum-private payment/i.test(CHm.pqSchemeNote(1, CHAINS.base).replace("to pay quantum-private", "")));
+  t("1296 L-8: the note goes into the confirm text / wallet-prompt hint (msg) and under the 'to' field (#to-scheme, set on input)", /note: pqSchemeNote\(m\.version, C\) \}\)/.test(app) && /const msg = \(note \? note \+ " " : ""\) \+ "You send "/.test(app) && /confirm\(msg \+/.test(app) && /id="to-scheme"/.test(html) && /\$\("to-meta"\)\.addEventListener\("input", showScheme\)/.test(app));
+  t("1296 L-9: a prefixed link for an unknown chain is detected (st:, st2:, st3:) and refused before anything else in doPay", CHm.unknownChainOfMeta("st2:zz:AAAA") === "zz" && CHm.unknownChainOfMeta("st:zz:0x12") === "zz" && CHm.unknownChainOfMeta("st3:zz:AA") === "zz" && CHm.unknownChainOfMeta("st2:base:AAAA") === null && CHm.unknownChainOfMeta("0x" + "12".repeat(66)) === null
+    && app.indexOf("const uk = unknownChainOfMeta(metaIn);") > 0 && app.indexOf("const uk = unknownChainOfMeta(metaIn);") < app.indexOf("const mc = chainOfMeta(metaIn);")); }
 console.log(fail ? "FAILED " + fail : "all passed"); process.exit(fail ? 1 : 0);

@@ -2,7 +2,7 @@ import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, 
 import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
 import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, usedCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
-import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote } from "./chains.js";
+import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta } from "./chains.js";
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
@@ -928,10 +928,10 @@ async function requireFresh(stealth) {
   let r = null; try { r = await readChain("eth_call", [{ to: STEALTHPAY, data: usedCall(stealth) }, "latest"], true); } catch { return; }      // an unreadable answer is not a refusal: the contract and the relayer still check
   if (isUsedAnswer(r)) throw new NotFreshError("This one-time address was already used.");
 }
-async function payStealth({ token, amount, raw: rawIn = null, d, own = false }) {
+async function payStealth({ token, amount, raw: rawIn = null, d, own = false, note = "" }) {
   if (!STEALTHPAY) throw new Error("The pay contract is not deployed on " + C.name + " yet");
   const ephTail = abiBytesTail(d.eph), tagWord = d.viewTag.slice(2).padEnd(64, "0");   // d.eph: the 33-byte key (scheme 1) or the pq/v1 blob (StealthPay v4)
-  if (token === "TOKEN" && !own) return payGasless({ amount, raw: rawIn, d, ephTail, tagWord });
+  if (token === "TOKEN" && !own) return payGasless({ amount, raw: rawIn, d, ephTail, tagWord, note });
   if (token === "TOKEN") {
     const raw = rawIn ?? BigInt(Math.round(amount * TUNIT));
     await requireFresh(d.stealth);
@@ -952,7 +952,7 @@ async function payStealth({ token, amount, raw: rawIn = null, d, own = false }) 
 }
 /** Token payment with ONE signature and no gas for the payer: EIP-3009 ReceiveWithAuthorization bound (via the nonce) to this exact
  *  stealth address, key, tag, fee and fee recipient; our relayer submits StealthPay.payWithAuthorization and takes `fee` from the amount. */
-async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord }) {
+async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord, note = "" }) {
   const stats = await api("/relay/stats").catch(() => { throw new Error("The relayer is not reachable."); });
   if (!stats.pay_enabled || !isAddr(stats.relayer) || stats.pay_fee == null) throw new Error("Gasless payments are not available on " + C.name + " right now.");
   if (String(stats.stealthpay || "").toLowerCase() !== STEALTHPAY.toLowerCase()) throw new Error("The relayer serves a different StealthPay contract; refusing.");
@@ -967,17 +967,17 @@ async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord }) {
   const nonce = paymentNonce(args);
   const onchain = await readChain("eth_call", [{ to: STEALTHPAY, data: sel("paymentNonce(address,address,bytes,bytes1,uint256,address)") + padAddr(USDC) + padAddr(d.stealth) + pad(192n) + tagWord + pad(fee) + padAddr(feeTo) + ephTail }, "latest"], true);
   if (String(onchain).toLowerCase() !== nonce.toLowerCase()) throw new Error("Payment nonce mismatch between this page and the contract; refusing to sign.");
-  const msg = "You send " + fmtTok(raw) + " " + SYM + ". The receiver gets " + fmtTok(raw - fee) + " " + SYM + ". The relayer fee for the gas is " + fmtTok(fee) + " " + SYM + " (to " + feeTo + "). You pay no gas.";
+  const msg = (note ? note + " " : "") + "You send " + fmtTok(raw) + " " + SYM + ". The receiver gets " + fmtTok(raw - fee) + " " + SYM + ". The relayer fee for the gas is " + fmtTok(fee) + " " + SYM + " (to " + feeTo + "). You pay no gas.";
   say("send-hint", msg + " Sign in your wallet…");
   if (!confirm(msg + "\n\nContinue and sign?")) throw new Error("Cancelled. Nothing was signed.");
-  const validBefore = Math.floor(Date.now() / 1000) + 3600;
+  const validBefore = Math.floor(Date.now() / 1000) + PAY_VALID_S;      // audit 1296 L-7: 15 min, not an hour: a refused or lost request leaves a short-lived authorization
   const typed = receiveTypedData({ token: TOK, chainId: C.chainId, from: acct, stealthPay: STEALTHPAY, amount: raw, validAfter: 0, validBefore, nonce });
   const sig = splitSig(await wallet("eth_signTypedData_v4", [acct, typed]));
   say("send-hint", "Sending through the relayer…");
   const { r, d: j } = await postRelay(fetch, API + "/relay/pay", {
     token: USDC, amount: raw.toString(), stealth: d.stealth, eph: d.eph, viewTag: d.viewTag, fee: fee.toString(), feeRecipient: feeTo,
     auth: { from: acct, validAfter: "0", validBefore: String(validBefore), v: sig.v, r: sig.r, s: sig.s } },
-    { onBusy: m => say("send-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, acct, nonce) });
+    { onBusy: m => say("send-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, acct, nonce), validUntil: validBefore });
   if (isNotFresh(j.error)) throw new NotFreshError("That one-time address was taken before the payment went through.");
   if (!r.ok || j.error) throw new Error((j.error || "relayer error") + ".");
   if (j.used) j.hash = await txOfLogs({ address: STEALTHPAY, topics: [PAID_TOPIC, "0x" + padAddr(d.stealth)] }, () => true);
@@ -987,6 +987,7 @@ async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord }) {
 }
 // ---- amount: two linked fields, "you pay" and "receiver gets"; editing one fills the other using the relayer's gasless fee
 let payFee = null, payBpsNow = 0, amtSrc = "amount";
+const PAY_VALID_S = 900;      // audit 1296 L-7: lifetime of a gasless payment authorization (relayer needs > 30 s left)
 const PAY_BPS_CAP = 100;       // this page never accepts a percentage fee above 1% of the payment, whatever the relayer announces
 const payBps = s => { const b = Number(s.pay_fee_bps || 0); if (!Number.isInteger(b) || b < 0 || b > PAY_BPS_CAP) throw new Error("The relayer announces an unusual fee rate; refusing."); return b; };
 api("/relay/stats").then(s => { if (s.pay_enabled && s.pay_fee != null) { const f = BigInt(s.pay_fee), b = payBps(s); payFee = f; payBpsNow = b; } calc(); }).catch(() => {});
@@ -1009,6 +1010,8 @@ async function doPay(own) {
     if (!acct && !(await connect())) return;
     let metaIn = $("to-meta").value.trim();
     try { const u = new URL(metaIn); metaIn = u.searchParams.get("to") || metaIn; } catch {}
+    const uk = unknownChainOfMeta(metaIn);
+    if (uk) throw new Error("This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.");      // audit 1296 L-9: never paid on this page's own chain instead
     const mc = chainOfMeta(metaIn);
     if (mc && mc.key !== C.key) throw new Error("This meta-address is for " + mc.name + ". Open this page with ?chain=" + mc.key + " to pay it.");
     const m = parseAnyMeta(metaIn), memo = $("memo") ? $("memo").value.trim() : "";
@@ -1024,7 +1027,7 @@ async function doPay(own) {
     for (let tries = 0; ; tries++) {
       d = pq ? deriveForPaymentPQ(m, { memo }) : (c => ({ ...c, eph: c.ephPub }))(deriveForPayment(m));
       say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…" + (pq ? " (quantum-private)" : m.version === 2 ? " (classic: quantum-private payments are not enabled on " + C.name + " yet)" : ""));
-      try { tx = await payStealth({ token, amount, raw: a.send, d, own }); break; }   // raw = exactly what leaves the wallet, no float round trip
+      try { tx = await payStealth({ token, amount, raw: a.send, d, own, note: pqSchemeNote(m.version, C) }); break; }      // audit 1296 L-8: the scheme is in the confirmation text and the wallet-prompt hint   // raw = exactly what leaves the wallet, no float round trip
       catch (e) {
         if (!e || !e.notFresh || tries >= (token === "TOKEN" && !own ? 2 : 1)) throw e;
         const msg = "The one-time address was already used by someone else. Nothing was spent. Use a new address and ask the wallet again?";
@@ -1040,5 +1043,16 @@ async function doPay(own) {
   } catch (e) { say("send-hint", e.message || String(e), "bad"); }
 }
 const doPayOnce = once(doPay);
+// audit 1296 L-8/L-9: the scheme a link will be paid with is shown under the "to" field as soon as the link parses (this line is not overwritten by the send hints)
+function showScheme() {
+  let s = $("to-meta").value.trim(), t = "";
+  try { const u = new URL(s); s = u.searchParams.get("to") || s; } catch {}
+  if (s) { const uk = unknownChainOfMeta(s), mc = chainOfMeta(s);
+    if (uk) t = "This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.";
+    else if (mc && mc.key !== C.key) t = "This link is for " + mc.name + ".";
+    else { try { t = pqSchemeNote(parseAnyMeta(s).version, C); } catch { t = ""; } } }
+  $("to-scheme").textContent = t;
+}
+$("to-meta").addEventListener("input", showScheme); showScheme();
 $("btn-pay").addEventListener("click", () => doPayOnce(false));
 resumeFast().catch(() => {});     // follows the parts of an earlier "private, fast" withdraw whose tab was closed (needs no keys)
