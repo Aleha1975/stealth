@@ -68,5 +68,52 @@ env["STEALTHPAY"] = V4 + ","
 p = subprocess.run([sys.executable, "-B", "-c", "import stealth_indexer"], cwd=HERE, env=env, capture_output=True, text=True)
 check("a trailing comma stops the start (empty entry)", p.returncode != 0)
 
+# ---- audit 1295 M-3: /announcements is cut by BYTES (~1.5 MB) and the client keeps paging from next; uncached builds are bounded (503 + Retry-After)
+import json, threading, urllib.request, urllib.error
+m = load(V4 + "," + V3, V2); m.init_db()
+c = m.db()
+N_PQ = 1600                                          # 1600 full-size PQ rows: ~4.5 MB of JSON if sent in one page
+for i in range(N_PQ):
+    c.execute("INSERT INTO ann(block,tx,log_index,scheme,stealth,caller,eph,meta,view_tag,payer,paid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (100 + i, "0x%064x" % (i + 1), 0, PQ, "0x%040x" % (i + 1), V4, "0x02" + "cd" * 1392, "0x11eeeeeeee" + "00" * 52, "0x11", None, 0))
+c.commit(); c.close()
+srv = m.BoundedServer(("127.0.0.1", 0), m.H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+def get(p):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (srv.server_address[1], p), timeout=30) as r: return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as e: return e.code, e.read(), dict(e.headers)
+st, b, _ = get("/announcements?since=0&limit=2000"); d = json.loads(b)
+check("M-3 a page of full PQ rows stays under the byte cap", st == 200 and len(b) <= m.ANN_MAX_BODY + 4096 and m.ANN_MAX_BODY <= (1600 << 10))
+check("M-3 the cut page is shorter than limit, says more, and next = its last id", 0 < len(d["rows"]) < 2000 and d.get("more") is True and d["next"] == d["rows"][-1]["id"])
+check("M-3 rows of a cut page keep every field", all(k in d["rows"][0] for k in ("id", "block", "tx", "scheme", "stealth", "caller", "eph", "meta", "payer", "final", "verified")) and d["rows"][0]["scheme"] == PQ and len(d["rows"][0]["eph"]) == 2 + 2 * 1393)
+since, seen, pages = 0, [], 0                         # the web client's loop (web/app.js scan): until an empty page or next == since
+while True:
+    st, b, _ = get("/announcements?since=%d&limit=2000" % since); d = json.loads(b); pages += 1
+    seen += [r["id"] for r in d["rows"]]
+    if not d["rows"] or d["next"] == since or pages > 50: break
+    since = d["next"]
+check("M-3 paging from next returns every row exactly once, in order", seen == list(range(1, N_PQ + 1)) and pages >= 4)
+check("M-3 the last page is not marked more", "more" not in d)
+st, b, _ = get("/announcements?since=%d&limit=10" % (N_PQ - 3)); d = json.loads(b)
+check("M-3 a small page is unchanged (no cut, no more)", st == 200 and [r["id"] for r in d["rows"]] == [N_PQ - 2, N_PQ - 1, N_PQ] and "more" not in d)
+old_cap = m.ANN_MAX_BODY; m.ANN_MAX_BODY = 10
+st, b, _ = get("/announcements?since=5&limit=7"); d = json.loads(b)
+check("M-3 one row always goes out even if it alone is above the cap (no stall)", st == 200 and [r["id"] for r in d["rows"]] == [6] and d["next"] == 6 and d.get("more") is True)
+m.ANN_MAX_BODY = old_cap
+held = [m._ann_build.acquire(blocking=False) for _ in range(m.ANN_MAX_INFLIGHT)]
+st, b, h = get("/announcements?since=7&limit=9")
+check("M-3 with ANN_MAX_INFLIGHT (%d) builds running, another uncached request gets 503 + Retry-After" % m.ANN_MAX_INFLIGHT, all(held) and m.ANN_MAX_INFLIGHT == 4 and st == 503 and h.get("Retry-After") == "1" and json.loads(b).get("error"))
+m._ann_cache.clear(); m._ann_size[0] = 0
+for _ in held: m._ann_build.release()
+st, b, _ = get("/announcements?since=0&limit=2000")
+check("M-3 the permit comes back: the next request is served", st == 200 and json.loads(b)["rows"][0]["id"] == 1)
+held = [m._ann_build.acquire(blocking=False) for _ in range(m.ANN_MAX_INFLIGHT)]
+st, b, _ = get("/announcements?since=0&limit=2000")
+check("M-3 a cached canonical page is still served while builds are saturated", st == 200 and json.loads(b)["rows"][0]["id"] == 1)
+for _ in held: m._ann_build.release()
+st, _, _ = get("/head")
+check("M-3 other routes are not limited by the /announcements permits", st == 200)
+srv.shutdown()
+
 print("%d passed, %d failed" % (ok, fail))
 sys.exit(1 if fail else 0)

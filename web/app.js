@@ -49,7 +49,9 @@ if (q.get("to")) { $("to-meta").value = q.get("to"); document.querySelector('[da
 else if (["receive", "payments", "pay"].includes(q.get("tab"))) document.querySelector('[data-pane="' + q.get("tab") + '"]').click();
 
 // ---- wallet (payer path only talks to the wallet's own provider; reads go through our API)
-async function api(path) { const r = await fetch(API + path, { cache: "no-store", signal: timeoutSignal(30000) }); const d = await r.json(); if (!r.ok || d.error) throw new Error(d.error || ("api " + r.status)); return d; }
+async function api(path) { const r = await fetch(API + path, { cache: "no-store", signal: timeoutSignal(30000) }); const d = await r.json().catch(() => ({})); if (!r.ok || d.error) throw Object.assign(new Error(d.error || ("api " + r.status)), { status: r.status, retryAfter: Number(r.headers.get("Retry-After")) || 0 }); return d; }
+// audit 1295 M-3: the indexer bounds parallel /announcements builds (503 + Retry-After) and cuts a page by bytes (fewer rows than limit, next = last id): retry the busy answer a few times, keep paging from next
+async function apiRetry(path, tries = 6) { for (let i = 0; ; i++) { try { return await api(path); } catch (e) { if (i >= tries - 1 || !(e && (e.status === 503 || e.status === 429))) throw e; await new Promise(r => setTimeout(r, Math.min(10, Math.max(1, e.retryAfter || 1)) * 1000 * (1 + i / 2))); } } }
 async function wallet(method, params) { return window.ethereum.request({ method, params }); }
 function setAcct(a) {
   const changed = acct && (a || "").toLowerCase() !== acct;
@@ -207,8 +209,8 @@ async function scan() {
     since = man.tail_since_id;
   }
   for (let loops = 0; ; loops++) {
-    if (loops > 5000) throw new Error("The index returned an implausible number of announcements; stopping.");     // 1098 I-3
-    const d = await api("/announcements?since=" + since + "&limit=2000");
+    if (loops > 50000) throw new Error("The index returned an implausible number of announcements; stopping.");     // 1098 I-3 (1295 M-3: pages cut by bytes hold ~500 PQ rows, hence 50000)
+    const d = await apiRetry("/announcements?since=" + since + "&limit=2000");
     if (!Array.isArray(d.rows)) throw new Error("bad announcements answer");      // 1159 I-3: checked BEFORE iterating
     for (const r of d.rows) { if (r && (r.scheme === 1 || r.scheme === PQ_SCHEME_ID)) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
     if (n % 2000 === 0 && n) say("pay-hint", n + " announcements checked…");

@@ -12,6 +12,8 @@
 API (127.0.0.1:3873, за nginx как /stealth-api/):
   GET /head                                  -> {head, chain_head, lag, count, ts, start, final_block, safe_block, epoch}   (epoch растёт, когда реорг/откат цепи убрал строки: клиент, державший старые, перечитывает)
   GET /announcements?since=<id>&limit=<n>     -> {rows:[{id,block,tx,scheme,stealth,caller,eph,meta,payer,final,verified}], next, final_block, epoch}   (final = block <= final_block: строку реорг уже не уберёт)
+                                              аудит 1295 M-3: тело <= STEALTH_ANN_MAX_BODY (~1.5 МБ) -- страница может быть короче limit (тогда more: true), клиент продолжает с since=next;
+                                              больше STEALTH_ANN_MAX_INFLIGHT некэшированных сборок сразу -> 503 + Retry-After
   Статические страницы истории (nginx, не Python): STEALTH_PAGES_DIR/manifest.json + p<k>.json(.gz), по PAGE_SIZE=1024 строк на страницу
   (id в [k*1024+1, (k+1)*1024]), строка = [id,block,tx,stealth,eph,meta,payer,verified] (verified: 1 = объявил наш StealthPay и квитанция разобрана, а у токеновой строки в ней найден Transfer на объявленную сумму; у строки payETH сумму гарантирует контракт, логи её не показывают; старые страницы без 8-го поля клиент считает «не подтверждено», пока --backfill-paid не перепишет их и не поднимет версию). Страница пишется только когда полная И все её строки
   не новее "финального" блока (реорг-страж их уже не тронет); /announcements?since=tail_since_id отдаёт только хвост.
@@ -89,6 +91,8 @@ MAX_THREADS = int(os.environ.get("STEALTH_MAX_THREADS", "64"))
 SOCK_TIMEOUT = float(os.environ.get("STEALTH_SOCK_TIMEOUT", "10"))
 REQ_DEADLINE = float(os.environ.get("STEALTH_REQ_DEADLINE", "30"))   # весь запрос целиком (аудит 1158 F-7); самый долгий законный вызов -- мультикол 20 с
 ANN_CACHE_BYTES = int(os.environ.get("STEALTH_ANN_CACHE_BYTES", str(16 << 20)))   # аудит 1158 F-5: ~12 полных ответов по 1.3 МБ; раньше 256 записей = 300+ МБ
+ANN_MAX_BODY = int(os.environ.get("STEALTH_ANN_MAX_BODY", str(1536 << 10)))     # аудит 1295 M-3: потолок тела /announcements по БАЙТАМ (~1.5 МБ). PQ-строка ~3 КБ JSON: 2000 таких = 6+ МБ; страница режется раньше, next = последний отданный id, клиент продолжает с since=next
+ANN_MAX_INFLIGHT = int(os.environ.get("STEALTH_ANN_MAX_INFLIGHT", "4"))         # аудит 1295 M-3: одновременных НЕкэшированных сборок /announcements; сверх -- 503 + Retry-After (64 потока x ~20 МБ было больше MemoryMax=512M)
 _env_rpc = [u.strip() for u in os.environ.get("STEALTH_RPC", "").split(",") if u.strip()]
 RPCS = _env_rpc or [u for u in [os.environ.get(k) for k in CC["rpc_env"]] + CC["rpcs"] if u]
 RPCS = list(dict.fromkeys(RPCS))                                # одинаковые URL -- не два независимых узла
@@ -171,6 +175,7 @@ def rdb():
 _ann_cache = {}                 # (since, limit) -> (ts, body bytes): много клиентов листают одни и те же страницы. Только канонические ключи и потолок по БАЙТАМ (аудит 1158 F-5)
 _ann_lock = threading.Lock()
 _ann_size = [0]                 # байт в _ann_cache
+_ann_build = threading.BoundedSemaphore(max(1, ANN_MAX_INFLIGHT))     # аудит 1295 M-3: сборки ответа /announcements мимо кэша
 _small = {}                     # кэш /receipt и /usdc-domain: key -> (ts, obj)
 ANN_TTL = float(os.environ.get("STEALTH_ANN_TTL", "1.5"))
 _count = {"t": 0, "n": 0}       # COUNT(*) на большой таблице дорог: кэш 5 с
@@ -894,6 +899,10 @@ class H(BaseHTTPRequestHandler):
     def _raw(self, code, body):
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def _busy(self, retry=1):
+        body = json.dumps({"error": "busy, retry shortly"}, separators=(",", ":")).encode()
+        self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store"); self.send_header("Retry-After", str(retry))
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         _tl.dl = time.time() + REQ_DEADLINE; _tl.calls = 0
         u = urlparse(self.path); q = parse_qs(u.query)
@@ -919,12 +928,24 @@ class H(BaseHTTPRequestHandler):
                 if canon:
                     with _ann_lock: hit = _ann_cache.get(key)
                     if hit and now - hit[0] < ANN_TTL: return self._raw(200, hit[1])
-                rows = c.execute("SELECT id,block,tx,scheme,stealth,caller,eph,meta,payer,paid FROM ann WHERE id>? ORDER BY id LIMIT ?", (since, limit)).fetchall()
-                fb = c.execute("SELECT v FROM meta WHERE k='final_block'").fetchone(); fb = int(fb[0]) if fb else -1
-                ep = c.execute("SELECT v FROM meta WHERE k='epoch'").fetchone()
-                out = [{"id": r[0], "block": r[1], "tx": r[2], "scheme": r[3], "stealth": r[4], "caller": r[5], "eph": r[6], "meta": r[7], "payer": r[8], "final": r[1] <= fb, "verified": verified(r[5], r[9], r[7])} for r in rows]
-                body = json.dumps({"rows": out, "next": out[-1]["id"] if out else since, "final_block": fb if fb >= 0 else None, "epoch": int(ep[0]) if ep else 0}, separators=(",", ":")).encode()
-                if canon and since <= c.execute("SELECT COALESCE(MAX(id),0) FROM ann").fetchone()[0]: _ann_put(key, now, body)       # только since в пределах таблицы: пустые ответы за хвостом не копятся (аудит 1163 I-1)
+                if not _ann_build.acquire(blocking=False): return self._busy(1)      # аудит 1295 M-3: не больше ANN_MAX_INFLIGHT сборок сразу; клиент повторит
+                try:
+                    fb = c.execute("SELECT v FROM meta WHERE k='final_block'").fetchone(); fb = int(fb[0]) if fb else -1
+                    ep = c.execute("SELECT v FROM meta WHERE k='epoch'").fetchone()
+                    parts, size, last, cut = [], 0, since, False
+                    cur = c.execute("SELECT id,block,tx,scheme,stealth,caller,eph,meta,payer,paid FROM ann WHERE id>? ORDER BY id LIMIT ?", (since, limit))
+                    for r in cur:                                                  # построчно, без fetchall: в памяти только то, что уйдёт в ответ
+                        j = json.dumps({"id": r[0], "block": r[1], "tx": r[2], "scheme": r[3], "stealth": r[4], "caller": r[5], "eph": r[6], "meta": r[7], "payer": r[8], "final": r[1] <= fb, "verified": verified(r[5], r[9], r[7])}, separators=(",", ":")).encode()
+                        if parts and size + len(j) + 1 > ANN_MAX_BODY: cut = True; break      # аудит 1295 M-3: потолок по байтам; хотя бы одна строка уходит всегда (иначе клиент встал бы)
+                        parts.append(j); size += len(j) + 1; last = r[0]
+                    cur.close()
+                    tail = {"next": last, "final_block": fb if fb >= 0 else None, "epoch": int(ep[0]) if ep else 0}
+                    if cut: tail["more"] = True                                  # страница обрезана по байтам: продолжать с since=next (клиент и так листает до пустого ответа)
+                    body = b'{"rows":[' + b",".join(parts) + b"]," + json.dumps(tail, separators=(",", ":")).encode()[1:]
+                    del parts
+                    if canon and since <= c.execute("SELECT COALESCE(MAX(id),0) FROM ann").fetchone()[0]: _ann_put(key, now, body)       # только since в пределах таблицы: пустые ответы за хвостом не копятся (аудит 1163 I-1)
+                finally:
+                    _ann_build.release()
                 return self._raw(200, body)
             if route == "known":
                 addr = one("addr").lower()
