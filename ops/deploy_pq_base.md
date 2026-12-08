@@ -11,7 +11,7 @@ What changes in production:
 | `/opt/stealth-base/stealth_indexer.py` | accepts scheme 0x4C5051 (5001297) only from our StealthPay addresses, v4 length rule; `STEALTHPAY` may be a comma list |
 | `/opt/stealth-base/relayer.mjs` | accepts the PQ blob in `/relay/pay`; pays through the FIRST `STEALTHPAY` address; also the audit 1171 I-3 log line the RH copy already has |
 | `/opt/stealth-base/base.env` | `STEALTHPAY` becomes `<v4>,<v3>` |
-| unchanged | `relay-util.mjs`, `chains.json`, nginx, units, RH files, `STEALTH_START_BLOCK` (no reindex) |
+| unchanged (round 1 only; rounds 3 and 4 change `chains.json` and nginx, see below) | `relay-util.mjs`, `chains.json`, nginx, units, RH files, `STEALTH_START_BLOCK` (no reindex) |
 
 Units (read from the server): `stealth-indexer-base.service`, `stealth-relayer-base.service` (both `User=stealth`,
 `WorkingDirectory=/opt/stealth-base`, `EnvironmentFile=/opt/stealth-base/base.env`). Web: nginx static, no restart.
@@ -137,7 +137,7 @@ curl -s $A/stealth-api/base/head; echo                       # lag small, count 
 curl -s $A/stealth-api/rh/relay/stats | python3 -c 'import json,sys; print(json.load(sys.stdin)["stealthpay"])'   # RH unchanged: 0x6f48…8ac7
 V=$(curl -s $A/stealth-zec/app.html | grep -o 'app.js?v=[0-9a-f]*' | cut -d= -f2); echo "v=$V"            # = git rev-parse --short HEAD
 curl -s "$A/stealth-zec/chains.js?v=$V" | grep -c '0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf'             # 1
-curl -s "$A/stealth-zec/chains.js?v=$V" | grep -c 'pq: true'                                                # 1 (base only)
+curl -s "$A/stealth-zec/chains.js?v=$V" | grep -c '^    pq: true,'                                          # 1 (base only; the other 3 matches of 'pq: true' are comments)
 curl -s "$A/stealth-zec/chains.js?v=$V" | grep -c 'appFeeRecipient: "loop_hole.near"'                       # 1 (fee unchanged)
 curl -s "$A/stealth-zec/vendor/pq.js" | shasum -a 256                                                       # 22c588c64d2f407f01ad1b0c8b24f26cf8ed4462a85fd31703dfb637e2e97857
 curl -s -o /dev/null -w '%{http_code}\n' "$A/stealth-zec/stealth-pq.js?v=$V"                                # 200
@@ -197,10 +197,11 @@ Files: `server/stealth_indexer.py`, `server/relayer.mjs`, `server/chains.json` (
   an empty answer and retries a 503; the old page (`abe8b60`) has no retry and fails a scan on the first busy answer
   (audit 1296 I-3), so ship web and indexer together.
 - Relayer: on Base the L1 data fee is read from the GasPriceOracle (`0x42..0F`, from chains.json; override
-  `STEALTH_RELAY_L1_ORACLE`; since round 3 only "off" disables it) and counted in the estimate, the daily budget and the receipt. Default fee
-  ceiling is now budget / 4 / 297600 (was / 250000): Base 0.0002 ETH/day -> ~0.168 gwei. New per-transaction cost
-  ceiling (L2 + L1) `STEALTH_RELAY_MAX_TX_COST_WEI`, default max(budget / 4, ceiling x 297600). Smoke check: one
-  gasless PQ payment, then `/relay/stats` `gas_spent_today_eth` includes the L1 fee shown on Basescan.
+  `STEALTH_RELAY_L1_ORACLE`; since round 3 only "off" disables it) and counted in the estimate, the daily budget and the receipt.
+  Ceilings as of round 3 (audit 1298 L-22, the round-2 formulas are gone): price ceiling `STEALTH_RELAY_MAX_FEE_WEI`, default
+  budget / 4 / 250000 (Base 0.0002 ETH/day -> 2e8 wei = 0.2 gwei); per-transaction cost ceiling (L2 + L1)
+  `STEALTH_RELAY_MAX_TX_COST_WEI`, default budget / 4 (Base 5e13 wei), independent of the price ceiling; no max().
+  Smoke check: one gasless PQ payment, then `/relay/stats` `gas_spent_today_eth` includes the L1 fee shown on Basescan.
 - Check that `STEALTH_RELAY_PAY_FEE` (USDC) still covers L2 gas + L1 fee of a PQ payment at today's prices.
 
 ## Round 3 (audit 1296 fixes): what changes on the next deploy
@@ -217,7 +218,11 @@ scp server/chains.json root@46.224.154.72:/opt/stealth-base/chains.json.new
 ssh root@46.224.154.72 'cd /opt/stealth-base && mv chains.json chains.json.bak-$(date -u +%Y%m%d) && mv chains.json.new chains.json && chown stealth: chains.json && sha256sum chains.json'
 shasum -a 256 server/chains.json                       # must equal the server line above
 ssh root@46.224.154.72 'grep -c l1_fee_oracle /opt/stealth-base/chains.json; grep -n STEALTH_RELAY_L1_ORACLE /opt/stealth-base/base.env || echo "no override"'
+# pass: the first number is 1 AND the second command prints "no override" (any STEALTH_RELAY_L1_ORACLE line, "=off" included, must be removed first)
 ```
+
+Order (audit 1298 L-22): this chains.json install and the nginx step below come BEFORE the relayer and indexer restarts
+of section 4; the relayer exits at start on Base without the oracle.
 
 After the relayer restart the journal must show (this replaces the round-2 smoke check, which passed with the oracle off):
 
@@ -228,6 +233,26 @@ ssh root@46.224.154.72 'journalctl -u stealth-relayer-base -n 50 --no-pager | gr
 ```
 
 nginx: copy the `/announcements` location of `server/deploy/stealth-base.conf` (and of `stealth-rh.conf` for RH),
-`nginx -t`, reload. Check: `curl -s https://<host>/stealth-api/base/announcements?since=0\&limit=1 | grep -o '"chain":"base"'`.
+`nginx -t`, reload. Check nginx itself, not the indexer's answer (audit 1298 L-1):
+`ssh root@46.224.154.72 'nginx -T 2>/dev/null | grep -c "X-St-Client \$st_ipkey"'` -> 2 (Base and RH locations).
+After the indexer restart and one scan: `journalctl -u stealth-indexer-base --since "-10 min" | grep -c "without X-St-Client"` -> 0.
 
 Indexer: no env change needed (defaults STEALTH_ANN_WAIT=3, STEALTH_ANN_QUEUE=32, STEALTH_ANN_PER_CLIENT=2).
+
+## Round 4 (audit 1298 fixes): what changes on the next deploy
+
+Files: `server/relayer.mjs`, `server/stealth_indexer.py`, `server/deploy/stealth-base.conf` and `stealth-rh.conf`
+(`/announcements` location: `proxy_cache_use_stale` removed), web `app.js`, `relay-post.js`, `private-withdraw.js`,
+`zec-hop.js`, `index.html`, `chains.js`, `stealth-pq.js` (comment), `blueprint/index.html`. No contract change, no env change.
+
+Order: nginx location (then the `nginx -T` check above), then indexer and relayer restarts (section 4), then web.
+
+- Relayer state file gains `wd` (free-withdrawal reserves of the day); an older file loads with 0. A malformed
+  `STEALTH_RELAY_GAS_BUDGET_WEI` now stops the start with a message (digits only).
+- Free withdrawals use at most half of the daily budget; a withdrawal to the signing address itself is refused.
+- Indexer: `/announcements` keys clients by IPv4 address or IPv6 /48; non-canonical requests get one build slot of
+  their own. No env change.
+
+Rollback for rounds 3 and 4: restore the previous `relayer.mjs`, `stealth_indexer.py`, web files and the previous
+`/announcements` nginx location from the backups of section 1 (`*.bak-<date>`), `nginx -t`, reload, restart both
+services. The relayer state file stays compatible both ways (an unknown `wd` field is ignored by older code).

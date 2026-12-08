@@ -1,4 +1,4 @@
-# StealthPay v4 and the PQ scheme: accepted residuals (audit 1295, updated for audit 1296)
+# StealthPay v4 and the PQ scheme: accepted residuals (audit 1295, updated for audits 1296 and 1298)
 
 Contract: Base `0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf` (Sourcify exact match). The deployed bytecode matches
 `src/StealthPay.sol` including the metadata hash, so the source is NOT edited for wording. Where the NatSpec differs,
@@ -70,6 +70,10 @@ The PQ view tag was `s_h[0]`. After a one-time address signs (every withdrawal),
 without breaking ML-KEM. New payments use `keccak256("loophole/pq/v1/tag" || S || ss || keccak256(ct))[0]`; the
 receiver accepts both forms. No contract change (the contract does not check the tag). Payments made before the
 change keep the old tag on chain; stated in Blueprint 15.2.4 / 15.6.2, the landing page and the receive note.
+Audit 1298 L-16: nothing enforces a time boundary. A payer page left open across the deploy, or another client, can
+still write the old tag, and the payments list labels both forms the same. The texts now say "payments that carry
+the old view tag" and give the test as "1-in-256 per candidate link" (with few candidate links that can single out
+the receiver). Per-row labelling of old-tag payments is planned with st3 (docs/pq-seed-v3.md), not built.
 
 ## Audit 1296 M-2: NatSpec of the deployed v4 source
 
@@ -79,3 +83,35 @@ applies: the link is protected against a quantum attacker who starts from the pu
 for payments made with the quantum-private scheme; not against an attacker who breaks the receiving wallet's own
 ECDSA key (Blueprint 15.6.1), not for scheme-1 payments to the same keys (15.6.3), and with the old-tag hint of
 15.6.2 for payments made before that change.
+
+## Audit 1298 M-3: free relayed withdrawals (decision)
+
+Becoming "known" does not cost a relayer fee: `payToken` is paid with the payer's own gas, and one payment of
+0.10 USDC makes an address known for good. Relayed withdrawals stay free (no client-side withdraw fee yet), with
+these bounds: at most 3 per address per day; a withdrawal to the signing address itself is refused; and free
+withdrawals reserve from their own share of the daily gas budget (half). Gasless payments, which pay a fee, keep the
+other half, so free withdrawals can no longer stop payments. Residual, accepted: an actor that holds about 30-35
+known addresses (one-time set-up of about 35 `payToken` calls and the 0.10 USDC per address, which it keeps) can use
+the free-withdrawal share for a day, every day; honest withdrawals then wait for the next day (funds are not at risk).
+The operator switch `STEALTH_RELAY_FEE_MIN` / `STEALTH_RELAY_REQUIRE_WITHDRAW_FEE` exists in the relayer; turning it on
+needs a client release that signs the fee authorization.
+
+## Audit 1298 M-4: what /announcements fairness holds against
+
+Requests are split in two classes. Canonical requests (limit 1000 or 2000; since = the tail start after the static
+history pages, or a next the indexer issued from a canonical answer) are cached and built once per key; there are only
+a few such keys at any time, so they cannot be multiplied. They get 3 build slots and a queue of 32, at most 2 per
+client. Every other request gets 1 slot, a queue of 4 and 1 per client. A client is an IPv4 address or an IPv6 /48.
+Bound that holds: any number of hosts or prefixes sending non-canonical requests can only fill the one non-canonical
+slot; honest scans (canonical) are not queued behind them. Residual: a flood of distinct canonical requests is limited
+to the few canonical keys and nginx's per-client rate; followers of a single-flight build still hold server threads
+while they wait (1298 L-13, open). Without the nginx `X-St-Client` line the indexer falls back to FIFO without a
+per-client share and logs one WARN line.
+
+## Audit 1298 M-1 / M-2: what the pay and withdraw pages say after a busy answer
+
+"Nothing was sent" is shown only when the first answer to a signed request is the relayer's pre-send refusal, and
+the relayer gives that answer only when it holds no earlier send of the same authorization. After any busy or
+ambiguous answer the page settles the outcome on chain from its own authorization: used -> followed as paid;
+otherwise "do not pay again yet". The pay page asks for a new signature (new one-time address) only when no earlier
+attempt of the same signature can be out.
