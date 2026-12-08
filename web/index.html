@@ -85,10 +85,10 @@
   <section id="quantum">
     <div class="eyebrow c">Quantum-ready</div>
     <h2>Private now. Private later.</h2>
-    <p class="lead c">Every payment leaves a record on-chain that never goes away. Someone can store it today and, once a quantum computer exists, work out which payments were yours. Loophole links on Base close that door.</p>
+    <p class="lead c">Every payment leaves a record on-chain that never goes away. Someone can store it today and, once a quantum computer exists, work out from your public link which payments were yours. Loophole links on Base close that door.</p>
     <div class="grid2 qgrid">
       <figure class="qcard">
-        <svg class="qd" viewBox="0 0 360 384" role="img" aria-labelledby="qd-t qd-d"><title id="qd-t">How a quantum-private payment is built</title><desc id="qd-d">The payer combines a classic key exchange with a post-quantum ML-KEM-768 key exchange. Both secrets are hashed into the one-time address, so linking the payment to you needs both broken.</desc><defs><marker id="qa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
+        <svg class="qd" viewBox="0 0 360 384" role="img" aria-labelledby="qd-t qd-d"><title id="qd-t">How a quantum-private payment is built</title><desc id="qd-d">The payer combines a classic key exchange with a post-quantum ML-KEM-768 key exchange. Both secrets are hashed into the one-time address, so an attacker who starts from your link needs both broken to tie the payment to you.</desc><defs><marker id="qa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker></defs>
           <rect x="70" y="8" width="220" height="48" rx="24"/><text x="180" y="30" text-anchor="middle">Payer</text><text x="180" y="47" text-anchor="middle" class="s">opens your link</text>
           <path d="M140,56 V92" marker-end="url(#qa)"/><path d="M220,56 V92" marker-end="url(#qa)"/>
           <rect x="8" y="96" width="166" height="84" rx="14"/><text x="91" y="124" text-anchor="middle">Classic ECDH</text><text x="91" y="144" text-anchor="middle" class="s">today’s standard</text><text x="91" y="163" text-anchor="middle" class="w">quantum: breakable</text>
@@ -96,13 +96,13 @@
           <path d="M91,180 V216" marker-end="url(#qa)"/><path d="M269,180 V216" marker-end="url(#qa)"/>
           <rect x="8" y="220" width="344" height="62" rx="14"/><text x="180" y="246" text-anchor="middle">Hash of both secrets</text><text x="180" y="266" text-anchor="middle" class="s">keccak256(“loophole/pq/v1” ‖ S ‖ ss ‖ …)</text>
           <path d="M180,282 V312" marker-end="url(#qa)"/>
-          <rect x="8" y="316" width="344" height="62" rx="14" class="pq"/><text x="180" y="342" text-anchor="middle">One-time address</text><text x="180" y="362" text-anchor="middle" class="s">linking it to you needs both broken</text>
+          <rect x="8" y="316" width="344" height="62" rx="14" class="pq"/><text x="180" y="342" text-anchor="middle">One-time address</text><text x="180" y="362" text-anchor="middle" class="s">from your link: needs both broken</text>
         </svg>
-        <figcaption>Two key exchanges, one address. Breaking today’s keys alone is not enough.</figcaption>
+        <figcaption>Two key exchanges, one address. Breaking the link’s classic keys alone is not enough.</figcaption>
       </figure>
       <div class="qcard">
         <table class="qcmp">
-          <caption>Who can link a payment to you</caption>
+          <caption>Who can link a payment to you, starting from your link</caption>
           <thead><tr><th scope="col"><span class="vh">Link</span></th><th scope="col">Attacker today</th><th scope="col">Future quantum computer</th></tr></thead>
           <tbody>
             <tr><th scope="row">Classic stealth link</th><td class="ok">Private</td><td class="bad">Linkable later</td></tr>
@@ -117,14 +117,14 @@
         </ul>
       </div>
     </div>
-    <p class="fine qfine">Quantum-ready protects who got paid. As on every EVM chain, the funds themselves are held by ordinary ECDSA keys, so we don’t call it fully quantum-secure. A post-quantum vault for funds is next. <a href="./lab/blueprint/#quantum">Details in the Blueprint</a></p>
+    <p class="fine qfine">Quantum-ready protects who got paid, against anyone who starts from your link and the public chain. Your keys come from a wallet signature, so someone who later breaks your wallet’s own key could re-create them and see your payments. As on every EVM chain, the funds themselves are held by ordinary ECDSA keys, so we don’t call it fully quantum-secure. A post-quantum vault for funds is next. <a href="./lab/blueprint/#quantum">Details in the Blueprint</a></p>
   </section>
 
   <section id="roadmap">
     <div class="eyebrow c">Roadmap</div>
     <h2>Full privacy, end to end.</h2>
     <div class="road">
-      <div class="rm live"><div class="tag">Live</div><b>Private receiving</b><ul><li>One link, a fresh address per payment</li><li>Pay and withdraw with no gas</li><li>Cross-chain swaps via NEAR Intents</li><li><span class="qtag">Live on Base</span> Quantum-private links: ML-KEM (the NIST post-quantum standard) next to today’s keys, so payments can’t be linked to you later, even by a quantum computer</li><li>Encrypted notes only the receiver can read</li></ul></div>
+      <div class="rm live"><div class="tag">Live</div><b>Private receiving</b><ul><li>One link, a fresh address per payment</li><li>Pay and withdraw with no gas</li><li>Cross-chain swaps via NEAR Intents</li><li><span class="qtag">Live on Base</span> Quantum-private links: ML-KEM (the NIST post-quantum standard) next to today’s keys, so someone starting from your link can’t tie payments to you later, even with a quantum computer</li><li>Encrypted notes only the receiver can read</li></ul></div>
       <div class="rm now"><div class="tag">In progress</div><b>Shielded withdrawals</b><ul><li>Withdrawals route through Zcash's shielded pool (Ironwood)</li><li>Millions of ZEC hide every transfer</li><li>One click, no Zcash wallet needed</li></ul></div>
       <div class="rm"><div class="tag">Next</div><b>No patterns left</b><ul><li>Random split and timing, so amounts can't be matched</li><li>Verifiable build, hosted on IPFS</li><li>Quantum-private links on Robinhood Chain</li><li>Post-quantum vault for the funds themselves (not live: today, as on every EVM chain, funds are controlled by ordinary ECDSA keys)</li></ul></div>
     </div>

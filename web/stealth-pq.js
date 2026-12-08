@@ -1,7 +1,12 @@
 /* Loophole "pq/v1": quantum-private stealth payments (hybrid secp256k1 ECDH + ML-KEM-768, FIPS 203). Keys never leave the device.
    Why: in scheme 1 everything a future quantum computer needs to link a payment to its receiver is public forever (the
    meta-address P_view and every announcement's P_eph): Shor on P_view gives S for every past payment. Here the stealth
-   address also depends on an ML-KEM shared secret, so linking needs BOTH discrete logs and ML-KEM broken.
+   address also depends on an ML-KEM shared secret, so an attacker who starts from the public link and the chain data needs
+   BOTH a discrete log and ML-KEM broken to link a payment.
+   Limit (audit 1295 H-1): every key here, the ML-KEM one included, is derived from one deterministic wallet signature over a
+   public request. An attacker who later breaks the receiving WALLET's own ECDSA key (its public key is exposed by any
+   transaction) re-creates that signature and with it all keys: every payment and note of that wallet. No ML-KEM break needed.
+   Design of an independent ML-KEM seed (link st3): docs/pq-seed-v3.md. Not quantum secure overall.
    Funds stay ECDSA-controlled (EVM): this protects the payment <-> receiver link, not the money.
 
    Sender:   S = p_eph·P_view (33 bytes, compressed); (ct, ss) = ML-KEM-768.Encaps(kemPub);
