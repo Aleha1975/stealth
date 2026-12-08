@@ -1,6 +1,7 @@
 # Design note: independent ML-KEM seed and link version st3
 
-Status: design only. Nothing here is implemented or deployed. Answers audit 1295 H-1 (options a + b) and L-8 (link checksum).
+Status: design only. Nothing here is implemented or deployed. Answers audit 1295 H-1 (options a + b) and L-8 (link
+checksum); revised for audit 1296 M-1 (view tag), M-3 (local copy), L-10 to L-13, I-2 and I-3.
 
 ## 1. Problem (audit 1295 H-1)
 
@@ -11,40 +12,69 @@ over a public request (`keyRequestTypedData(account)`):
 - ML-KEM-768 key pair: `keygen(d || z)` with `d = keccak256(r||s || "deepyield-stealth/mlkem-d/v1")`,
   `z = keccak256(r||s || "deepyield-stealth/mlkem-z/v1")`.
 
-The signature is deterministic (RFC 6979; the app checks it twice). So anyone who holds the wallet account's
-ECDSA private key can recompute `r||s` and with it all three keys. A future quantum attacker gets that private
-key from the account's public key (exposed by any transaction it has sent), then finds and reads every PQ
-payment to that wallet. ML-KEM is never attacked.
+The signature is deterministic (RFC 6979). The app asks for it a second time and compares only when no stored
+meta-address exists for the account; later sessions compare the result with the stored value (audit 1296 I-3).
+So anyone who holds the wallet account's ECDSA private key can recompute `r||s` and with it all three keys. A
+future quantum attacker gets that private key from the account's public key (exposed by any transaction it has
+sent), then finds and reads every PQ payment to that wallet. ML-KEM is never attacked. The same holds today,
+without a quantum computer, for anyone who obtains the key-request signature (for example by phishing).
 
-What holds today, and what the product now says (commit for H-1 text): privacy against an attacker who starts
-from the public link and the chain data. Not against one who targets a known wallet. Funds stay under ECDSA.
+What holds today, and what the product says (audit 1295 H-1 and 1296 M-2 texts): privacy against an attacker who
+starts from the public link and the chain data, for payments made with the quantum-private scheme. Not against one
+who targets a known wallet. Not for scheme-1 payments to the same keys. Funds stay under ECDSA.
+
+### 1.1 View tag (audit 1296 M-1, live in st2 code)
+
+Until the 1296 fix the PQ view tag was `s_h[0]`. When a one-time address signs (every withdrawal), its public key is
+known, and `s_h = dlog(P_stealth) - dlog(P_spend)` gives a quantum attacker a 1-in-256 test per payment and link
+without an ML-KEM break. Since the fix new payments use
+
+```
+view tag = keccak256("loophole/pq/v1/tag" || S || ss || keccak256(ct))[0]
+```
+
+which is not a function of `s_h`. The receiver accepts the new tag or the old `s_h[0]` (payments made before the
+change must still be found; accepting both reveals nothing new). What remains: payments made before the change keep
+the old tag on chain, and once withdrawn they keep the 1-in-256 test. st3 uses the new tag only.
 
 ## 2. Goal
 
-The ML-KEM decapsulation key must contain entropy that does not come from the wallet's ECDSA key. Then an
-attacker who breaks the wallet key gets the view key and the ECDH secret `S`, but not `ss`, so cannot compute
-`s_h`, the view tag, the stealth address or the note key.
+The ML-KEM decapsulation key must contain entropy that does not come from the wallet's ECDSA key, and no copy of that
+entropy may be protected only by something the wallet key can reproduce (audit 1296 M-3). Then an attacker who breaks
+the wallet key gets at most the signature-derived values, but not `ss`, so cannot compute `s_h`, the view tag, the
+stealth address or the note key of an st3 payment.
 
 Side effect: the stealth address private key is `spend + s_h`, and `s_h` needs `ss`. So the wallet-key attacker
-can no longer derive the stealth keys either (a stealth address that has sent a transaction still exposes its
-own public key, as on every EVM account).
+can no longer derive the stealth keys either (a stealth address that has sent a transaction still exposes its own
+public key, as on every EVM account).
 
-Non-goals: post-quantum control of funds; changing StealthPay v4, the scheme id 0x4C5051, the on-chain blob,
-the indexer or the relayer. Payer-side math (`deriveForPaymentPQ`) is unchanged.
+Non-goals: post-quantum control of funds; changing StealthPay v4, the scheme id 0x4C5051, the on-chain blob, the
+indexer or the relayer. Payer-side math (`deriveForPaymentPQ`) is unchanged apart from the view-tag label of 1.1,
+which st2 already uses.
 
 ## 3. Key material
 
 A 32-byte master secret `m` per wallet account (256 bits; ML-KEM-768 targets NIST category 3, so more is not
-useful). KEM seed:
+useful). Derivation (all labels carry a version):
 
 ```
-d = keccak256("loophole/st3/mlkem-d" || m)
-z = keccak256("loophole/st3/mlkem-z" || m)
+d       = keccak256("loophole/st3/mlkem-d" || m)
+z       = keccak256("loophole/st3/mlkem-z" || m)
 (kemPub, kemSecret) = ML-KEM-768.KeyGen_internal(d, z)
+spend3  = keccak256("loophole/st3/spend" || m || rs) mod n   (0 -> 1)
+view3   = keccak256("loophole/st3/view"  || m || rs) mod n   (0 -> 1)
 ```
 
-Spend and view keys stay as today (from the signature), so v1/v2 payments and the "one signature" flow for
-classic keys are unchanged.
+`rs` is always the canonical low-s `r||s` (64 bytes) of the key-request signature (audit 1296 I-2), as
+`pqKeysFromSignature` already uses for the st2 KEM seed.
+
+st3 has its own spend and view keys (audit 1296 L-13). Reason: with the st2 keys, a scheme-1 payment to the same
+receiver (a v1 link, a chain without v4, an old payment) stays linkable through the signature-derived view key, and
+anyone can build the receiver's v1 or st2 link from a public st3 link and hand the weaker form to a payer. With
+separate keys the st2/v1 links of the same wallet are different keys, and an st3 link is never paid with scheme 1 by
+our client (section 6). Someone can still build a classic link by hand from the two public keys of an st3 link; a
+payment made that way is found (the scan also tries scheme-1 rows with `view3`), is labelled "classic" and is not
+covered by the st3 wording. Spend and view keys for v1/st2 stay as today, so existing links keep working.
 
 Two ways to obtain `m` (the receiver picks one when creating the st3 link):
 
@@ -52,87 +82,147 @@ Two ways to obtain `m` (the receiver picks one when creating the st3 link):
 
 - `m = crypto.getRandomValues(32 bytes)` in the browser.
 - Backup, shown before the link is shown, at least one of:
-  - a 24-word phrase (BIP-39 English word list, its 8-bit checksum; encodes exactly `m`). The user must
-    re-enter three random words before the link appears.
-  - an encrypted backup file: `Argon2id(passphrase, salt16, m=64 MiB, t=3, p=1)` -> 32-byte key,
-    XChaCha20-Poly1305 over `m`, file = `{v:3, account, salt, nonce, ct}` (JSON). Never sent anywhere.
-- Local copy for convenience: IndexedDB, encrypted with a key derived from the wallet signature
-  (`keccak256("loophole/st3/local" || r||s)`). This protects against casual reading of browser storage only;
-  it does not weaken the design, because local storage is not on a public chain (no harvest-now).
-- New device: the app finds no local copy and asks for the phrase or the file.
+  - a 24-word phrase (BIP-39 English word list, its 8-bit checksum; encodes exactly `m`), labelled "Loophole
+    privacy phrase (not a wallet seed)". The user re-enters the full phrase before the link appears (audit 1296
+    L-12; three words prove too little).
+  - an encrypted backup file (audit 1296 L-12):
+    - passphrase: generated by the app, 8 words from a 7776-word list (~103 bits), shown once and re-entered in
+      full. A typed passphrase alone is not accepted.
+    - key = `Argon2id(passphrase_bytes, salt16, m=64 MiB, t=3, p=1, len=32, version 0x13)`, `salt16` random.
+    - `XChaCha20-Poly1305(key, nonce24 random)` over `m` with
+      AAD = `"loophole/st3/backup" || v(1 byte) || account(20 bytes) || salt16`, so a file relabelled to another
+      account or version fails the tag.
+    - file = `{v:3, kdf:"a2id-m64t3p1", account, salt, nonce, ct}` (JSON). Never sent anywhere.
+    - After decrypting, the app shows the fingerprint of the derived link (section 5) so the user can compare it.
+- Local copy (audit 1296 M-3). The wallet signature is never the only input to the key that protects it, because
+  a copy of the browser profile (malware, backups, a synced profile, a discarded disk) can be taken today and
+  opened later by whoever breaks the wallet key. Allowed forms, in order of preference:
+  1. WebAuthn PRF: a platform passkey created for this purpose; `K_local = keccak256("loophole/st3/local/prf" ||
+     prf(cred, salt = keccak256("loophole/st3/local" || account)))`. The PRF secret stays in the authenticator,
+     not in the profile.
+  2. Passphrase: `K_local = Argon2id(passphrase, salt16 random stored next to it, m=64 MiB, t=3, p=1, len=32,
+     0x13)`; the app asks for it once per session. Same floor as the backup file.
+  3. No local copy: the app asks for the phrase or the file each session.
+  A non-extractable WebCrypto key may be added as an extra layer, but it is not counted as protection against a
+  copy of the profile (it is stored in the same profile), so it is never used alone.
+  Cipher: XChaCha20-Poly1305, 24-byte random nonce, AAD = `"loophole/st3/local" || v || account(20 bytes)`.
+  Stored blob = `{v:1, kdf, salt?, nonce, ct}`. The UI says: "This browser's copy is not a backup."
 - Cost: "one signature recovers everything" no longer holds for st3 payments.
 
 ### 3b. Wallet signature plus passphrase (no storage)
 
-- `m = keccak256("loophole/st3/pass" || r||s || Argon2id(passphrase, salt = keccak256("loophole/st3/salt" || account)[0:16], m=64 MiB, t=3, p=1))`.
+- `m = keccak256("loophole/st3/pass/a2id-m64t3p1" || Argon2id(passphrase_bytes, salt16, m=64 MiB, t=3, p=1,
+  len=32, version 0x13))` with `salt16 = keccak256("loophole/st3/salt" || account || rs)[0:16]` (audit 1296 L-10).
+  The signature is inside the memory-hard step, so no table for a target account can be built before the wallet
+  key is broken. The parameter-set id is part of the tag, so raising the parameters later is a new set, not a
+  silent change of `kemPub`.
+- Passphrase bytes: NFKD, lower case, words joined by a single U+0020, no leading or trailing space, UTF-8.
+- Passphrase: generated by the app, at least 8 words from a 7776-word list (~103 bits). A typed passphrase alone is
+  not accepted.
 - Recovery: the same wallet signature and the same passphrase, on any device. Nothing to store.
-- Against the wallet-key attacker the strength is the passphrase's entropy times the Argon2id cost per guess.
-  The app requires at least 5 random words from a 7776-word list (~64 bits), generated by the app and shown
-  once; a user-typed passphrase is accepted only above the same estimated strength.
-- The salt is public by construction (account address): this is what makes recovery storage-free; the
-  memory-hard KDF is what limits guessing.
+- Strength, stated as it is: 3b is weaker than 3a. `kemPub` is public and deterministic in `m`, so every guess can
+  be checked offline with unlimited time once the wallet key is known. Classically 2^103 guesses at 64 MiB each is
+  far out of reach. Against a quantum attacker the generic bound is about 2^51.5 Grover iterations of a reversible
+  64 MiB Argon2id; we do not estimate that cost. 3a has 256 bits and no such search.
 
-Both modes give the same link format; the mode is not visible on chain or in the link.
+Both modes give the same link format; the mode is not visible on chain or in the link. The UI and section 7
+describe them differently.
 
 ## 4. Losing the secret loses funds
 
-A payment to an st3 link can only be found and spent with `kemSecret`. Lose the phrase/file (3a) or the
-passphrase (3b) and the funds at those stealth addresses are unrecoverable. The UI must say this in one plain
-sentence before the link is created, and must not show the link until the backup step is done. There is no
-server-side recovery and none is planned.
+A payment to an st3 link can only be found and spent with `m` (it sets `kemSecret`, `spend3` and `view3`). Lose the
+phrase/file (3a) or the passphrase (3b) and the funds at those stealth addresses are unrecoverable. The UI must say
+this in one plain sentence before the link is created, and must not show the link until the backup step (with full
+re-entry) is done. There is no server-side recovery and none is planned.
 
 ## 5. Link format st3 (also closes L-8)
 
 ```
 st3:<chain>:<base64url(payload || checksum)>
-payload  = 0x03 || spendPub(33) || viewPub(33) || kemPub(1184)
-checksum = keccak256("loophole/st3/checksum" || utf8(chain) || payload)[0:4]
+payload     = 0x03 || spendPub3(33) || viewPub3(33) || kemPub(1184)
+checksum    = keccak256("loophole/st3/checksum" || uint8(len(chain)) || utf8(chain) || payload)[0:4]
+fingerprint = first 8 hex characters of keccak256("loophole/st3/fp" || payload), shown next to the link
 ```
+
+The chain name is length-prefixed (audit 1296 I-2).
 
 Parsing rules (all must pass, else "not a valid link"):
 
 1. Strict base64url: canonical encoding only (unused trailing bits must be zero), no padding, exact length.
-2. `<chain>` must be a chain the client knows (audit I-8).
+2. `<chain>` must be a chain the client knows (audit I-8; st2 and v1 now follow the same rule, audit 1296 L-9).
 3. Version byte 0x03 and total length 1 + 33 + 33 + 1184 + 4.
-4. Checksum matches. A single changed character, a truncated or a re-wrapped link is refused before any payment
-   (audit 1295 L-8: today an st2 link with a damaged ML-KEM part still parses and the payment is lost).
-5. spendPub and viewPub are valid compressed secp256k1 points (as today).
-6. FIPS 203 encapsulation-key check on kemPub: decode the 12-bit coefficients (ByteDecode12) and require
-   every coefficient < q = 3329, i.e. ByteEncode12(ByteDecode12(ek)) == ek. Implemented in our code if the
-   vendored library does not expose it.
+4. Checksum matches. A changed character, a truncated or a re-wrapped link is refused before any payment, except
+   with probability 2^-32 per altered link (a truncated hash is not a distance code; audit 1296 I-2).
+5. spendPub3 and viewPub3 are valid compressed secp256k1 points.
+6. FIPS 203 encapsulation-key check on `ek[0:1152]` (the 384·k bytes of the polynomial vector, k = 3): decode the
+   12-bit coefficients (ByteDecode12) and require every coefficient < q = 3329, i.e.
+   ByteEncode12(ByteDecode12(ek[0:1152])) == ek[0:1152]. The last 32 bytes are `rho` and are not checked. The
+   vendored library already does this (`O.subarray(0,384*e.K)` before "wrong publicKey modulus").
 
-st2 links keep their current parser. They cannot get a checksum without a new version, which is st3. Until
-then the client shows the receiver's link with a "copy" button only (no manual retyping) and the payer side
-keeps the curve checks.
+The checksum protects against damage, not against replacement: a party that relays the link can hand over another
+valid link. The fingerprint lets the payer compare with the receiver over another channel.
+
+st2 links keep their current parser. They cannot get a checksum without a new version, which is st3. Until then
+the client offers the receiver's link through copy buttons and the pay link; the full string is also shown as
+selectable text, and the pay field accepts typed or pasted input (audit 1296 I-3), so the payer side keeps the curve
+checks and ML-KEM's own modulus check at encapsulation.
 
 ## 6. Migration from st2
 
-- Receiver, on "Derive my keys": if no st3 secret exists for the account, the page offers "Create a
-  quantum-private link (new)" with the backup step (3a) or the passphrase step (3b). The st2 and v1 links remain
-  in a collapsed "older links" box, as v1 is today.
-- Scanning: the key set holds both KEM secrets (st3 from `m`, st2 from the signature). A PQ announcement is
-  tried with both (two decapsulations instead of one, ~1 ms more per PQ row; the view tag depends on `ss`, so
-  it cannot pick the key in advance). v1 rows unchanged.
-- Payments already made to an st2 link keep the H-1 exposure; that cannot be changed after the fact. The page
-  says so in one line next to the older link.
-- Payers: st3 and st2 are both payable; the pay form says "older link" for st2 on a PQ chain, as it does for v1.
-- Chains: no change to `pq: true/false` logic; on a chain without v4 an st3 link is paid with scheme 1, same
-  wording as for st2 (audit 1295 M-2 text).
+- Receiver, on "Derive my keys": nothing on chain, in the link or on a server records that an st3 secret exists,
+  and a new browser has no local copy. So the page always asks "Restore my quantum-private link" or "Create a new
+  one", with the warning that a new one does not find payments to the old one (audit 1296 L-11).
+  - Restore 3a: phrase or file. Restore 3b: the passphrase (its own path).
+  - If the user has their link or fingerprint, the page compares it with the derived one and says "this
+    phrase/passphrase gives a different link" on a mismatch, instead of showing an empty scan.
+  - The key set can hold several st3 secrets (one per `m`); scanning tries each. Restoring adds, it does not
+    replace.
+- The st2 and v1 links remain in a collapsed "older links" box. Next to it, one line: "Payments to your older link
+  can be seen by someone who breaks your wallet's key."
+- Scanning: KEM secrets of all st3 sets plus the st2 one. A PQ announcement is tried with each (one decapsulation
+  per secret, ~0.5 ms each; the view tag depends on `ss`, so it cannot pick the key in advance). Each found row
+  records which secret matched; the label follows it (audit 1296 L-13): st3 -> "quantum-private", st2 ->
+  "quantum-private (older link: limited protection)", scheme 1 -> no quantum label. v1 rows unchanged.
+- Payments already made to an st2 link keep the H-1 exposure (and, before the 1296 change, the old view tag); that
+  cannot be changed after the fact.
+- Payers: st3 and st2 are both payable on a PQ chain; the pay form says "older link" for st2, as it does for v1, and
+  the scheme note is shown under the "to" field and in the confirmation text (audit 1296 L-8).
+- Chains: an st3 link is paid only with the PQ scheme. On a chain with `pq: false` the client refuses it ("this link
+  needs quantum-private payments, which are not enabled on <chain> yet") and the receive page there does not offer
+  st3.
 - Indexer, relayer, contract: no change.
 
 ## 7. Wording once st3 is live
 
-"Quantum-private: someone who starts from your link, the chain or your wallet's public key can't link payments to
-you, even with a future quantum computer, as long as your backup phrase (or passphrase) stays secret. Funds stay
-under ordinary ECDSA keys." Never "fully quantum secure".
+Mode 3a: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your list) can't
+be linked to you by someone who starts from your link, the chain or your wallet's public key, even with a future
+quantum computer, as long as your privacy phrase or backup file, and this browser's unlock (passkey or passphrase),
+stay secret. Payments to your older links are not covered. Funds stay under ordinary ECDSA keys."
+
+Mode 3b: the same, with "as long as your passphrase stays secret; this mode is weaker than a privacy phrase, because
+someone who breaks your wallet key can try passphrases offline."
+
+Only for chains with `pq: true`. Never "fully quantum secure".
 
 ## 8. Tests to write with the implementation
 
-- Vectors: `m` -> (d, z) -> kemPub, cross-checked with kyber-py in `server/pq_ref.py` -> `web/pq_vectors.json`.
-- Phrase: 24 words <-> `m` round trip; wrong checksum word refused.
-- Backup file: round trip; wrong passphrase refused; tampered file refused (AEAD).
-- 3b: same signature + passphrase on two runs -> same kemPub; different passphrase -> different kemPub.
-- st3 parser: every single-character change of a valid link is refused (checksum); non-canonical base64url
-  refused; unknown chain refused; kemPub with one coefficient >= 3329 refused.
+- Vectors: `m` -> (d, z) -> kemPub, spend3, view3, cross-checked with kyber-py in `server/pq_ref.py` ->
+  `web/pq_vectors.json`.
+- Argon2id known-answer vectors (parameter set a2id-m64t3p1, version 0x13, 32-byte output) against an independent
+  implementation; passphrase normalisation (NFKD, case, spaces) vectors.
+- Phrase: 24 words <-> `m` round trip; wrong checksum word refused; full re-entry required.
+- Backup file: round trip; wrong passphrase refused; tampered ct refused; changed `account`, `v` or `salt` refused
+  (AAD); fingerprint shown after decrypting.
+- Local copy (M-3 negative test): a key set built from the wallet signature only, plus the IndexedDB blob, cannot
+  recover `m`; the blob decrypts only with the PRF output or the passphrase.
+- 3b: same signature + passphrase on two runs -> same kemPub; different passphrase -> different kemPub and the
+  "different link" message when the user's fingerprint is known; changing `rs` changes the Argon2id salt.
+- Several `m` per account: payments to both st3 links found; restore adds a set.
+- st3 parser: single-character changes of many random valid links refused (expect no pass in 10^6 trials; the
+  guarantee is 2^-32); non-canonical base64url refused; unknown chain refused; same payload under another chain
+  refused; kemPub with coefficient 3329 or 4095 at the first and the last position of `ek[0:1152]` refused; a link
+  with any `rho` accepted.
+- Row labels by matching secret (st3 / st2 / scheme 1).
 - Scan: a key set with st3 and st2 KEM secrets finds payments to both links; a wallet-key-only key set (the H-1
   attacker model: signature known, `m` unknown) finds the st2 payments and none of the st3 payments.
+- Pay: an st3 link on a `pq: false` chain is refused before any signature.
