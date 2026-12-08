@@ -245,3 +245,22 @@ Audit 1181 (notes)
   Both scripts also refuse tracked web/ files flagged assume-unchanged or skip-worktree and scan untracked files with --untracked-files=all (audit 1183 L-5); a .DS_Store is not counted as a git-ignored file (1183 I-7).
 - Preflight reads of the pay flow (one-time-address used check, USDC allowance and balance, paymentNonce) go to the two public endpoints of chains.js first and to the wallet's own RPC only when both fail (audit 1184 F5):
   a forged answer can at worst make the transaction revert on-chain (wasted gas, or relayer gas on payGasless), never move funds; the contract re-checks all four on submission.
+Audit 1296 (round 2 review), operations notes
+  L-3  The relayer logs at start "fee ceilings: price <wei/gas>; per-transaction cost <wei>; L1 fee oracle <address|off|none>" and then either
+       "L1 fee oracle <address> ok, sample fee <wei>", "ALERT L1 fee oracle returns 0 ...", "ALERT L1 fee oracle unreachable at start" or (wrong address / no
+       GasPriceOracle code) "ALERT L1 fee oracle ... is not a GasPriceOracle" and exits. STEALTH_RELAY_L1_ORACLE="" keeps chains.json; only "off" disables it;
+       chain id 8453 (and other OP-stack ids) refuses to start without an oracle. Each read has an 8 s deadline (STEALTH_RELAY_L1_DEADLINE_MS) and a failure is
+       "ALERT L1 fee oracle read failed". A receipt without l1Fee on such a chain keeps the reserve and raises "ALERT receipt without l1Fee ...".
+  L-4  STEALTH_RELAY_MAX_TX_COST_WEI and STEALTH_RELAY_MAX_FEE_WEI must be digits only; the cost ceiling must be 1 .. daily budget. The cost ceiling no longer
+       rises with an explicit MAX_FEE_WEI. ALERTs are throttled per cause (60 s each), so one cause cannot hide another.
+  L-5  The default price ceiling is GAS_BUDGET / 4 / 250000 again (Base 0.2 gwei, RH 10 gwei). The PQ blob and the L1 fee are bounded by the per-transaction
+       cost ceiling, so near the price ceiling large PQ payments are refused before classic ones (logged at start as a note).
+  L-1  Replacements read the L1 fee again and are refused above the per-transaction ceiling ("ALERT stuck transaction not replaced: tx cost ceiling");
+       gap fills charge 21000 x price + the padded L1 fee. A send is never signed above the price its reserve was computed with.
+  L-7  A /relay or /relay/pay refused before anything was sent (fee ceiling, L1 oracle) answers 503 { error, sent: false } with Retry-After: 60; the page
+       then says "Nothing was sent" and until when the signature stays valid (gasless payment authorizations now live 15 min).
+  M-4  Indexer /announcements: 4 builds (STEALTH_ANN_MAX_INFLIGHT); others wait up to STEALTH_ANN_WAIT (3 s) in a FIFO queue of STEALTH_ANN_QUEUE (32),
+       at most STEALTH_ANN_PER_CLIENT (2) per client key (X-St-Client = nginx $st_ipkey, trusted from loopback only), then 503. Continuation pages are cached.
+  L-6  nginx /announcements micro-cache: key prefixed with the chain, proxy_ignore_headers Cache-Control Expires, stale only while updating (never for 503 /
+       error / timeout), X-St-Client header. Copy the location blocks from stealth-base.conf / stealth-rh.conf; nginx -t before reload.
+

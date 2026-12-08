@@ -193,11 +193,41 @@ Files: `server/stealth_indexer.py`, `server/relayer.mjs`, `server/chains.json` (
 `app.html`, `app.js`, `chains.js`, `stealth-pq.js` (comment only), `index.html`, `blueprint/index.html`. No contract change.
 
 - Indexer: `/announcements` is cut at ~1.5 MB (`STEALTH_ANN_MAX_BODY`, bytes) and at most 4 uncached builds run at once
-  (`STEALTH_ANN_MAX_INFLIGHT`, 503 + Retry-After above it). Defaults need no env change. The web scan pages until an
-  empty answer and retries a 503, so the old page also works with the new indexer; ship web and indexer together anyway.
+  (`STEALTH_ANN_MAX_INFLIGHT`, 503 + Retry-After above it). Defaults need no env change. The new web scan pages until
+  an empty answer and retries a 503; the old page (`abe8b60`) has no retry and fails a scan on the first busy answer
+  (audit 1296 I-3), so ship web and indexer together.
 - Relayer: on Base the L1 data fee is read from the GasPriceOracle (`0x42..0F`, from chains.json; override
-  `STEALTH_RELAY_L1_ORACLE`, empty = off) and counted in the estimate, the daily budget and the receipt. Default fee
+  `STEALTH_RELAY_L1_ORACLE`; since round 3 only "off" disables it) and counted in the estimate, the daily budget and the receipt. Default fee
   ceiling is now budget / 4 / 297600 (was / 250000): Base 0.0002 ETH/day -> ~0.168 gwei. New per-transaction cost
   ceiling (L2 + L1) `STEALTH_RELAY_MAX_TX_COST_WEI`, default max(budget / 4, ceiling x 297600). Smoke check: one
   gasless PQ payment, then `/relay/stats` `gas_spent_today_eth` includes the L1 fee shown on Basescan.
 - Check that `STEALTH_RELAY_PAY_FEE` (USDC) still covers L2 gas + L1 fee of a PQ payment at today's prices.
+
+## Round 3 (audit 1296 fixes): what changes on the next deploy
+
+Files: `server/stealth_indexer.py`, `server/relayer.mjs`, `server/chains.json` (must carry Base `"l1_fee_oracle"`),
+`server/deploy/stealth-base.conf` and `stealth-rh.conf` (the `/announcements` location only), web `app.html`, `app.js`,
+`chains.js`, `chain-read.js`, `relay-post.js`, `stealth-pq.js`, `selftest.js`, `pq_vectors.json` (lab), `index.html`,
+`blueprint/index.html`. No contract change.
+
+Install and check `chains.json` (audit 1296 L-3; the round-1 table above lists it as unchanged, which no longer holds):
+
+```bash
+scp server/chains.json root@46.224.154.72:/opt/stealth-base/chains.json.new
+ssh root@46.224.154.72 'cd /opt/stealth-base && mv chains.json chains.json.bak-$(date -u +%Y%m%d) && mv chains.json.new chains.json && chown stealth: chains.json && sha256sum chains.json'
+shasum -a 256 server/chains.json                       # must equal the server line above
+ssh root@46.224.154.72 'grep -c l1_fee_oracle /opt/stealth-base/chains.json; grep -n STEALTH_RELAY_L1_ORACLE /opt/stealth-base/base.env || echo "no override"'
+```
+
+After the relayer restart the journal must show (this replaces the round-2 smoke check, which passed with the oracle off):
+
+```bash
+ssh root@46.224.154.72 'journalctl -u stealth-relayer-base -n 50 --no-pager | grep -E "fee ceilings:|L1 fee oracle"'
+# expect: "fee ceilings: price 200000000 wei/gas; per-transaction cost 50000000000000 wei; L1 fee oracle 0x4200...000F"
+#         "L1 fee oracle 0x4200...000F ok, sample fee <non-zero> wei"
+```
+
+nginx: copy the `/announcements` location of `server/deploy/stealth-base.conf` (and of `stealth-rh.conf` for RH),
+`nginx -t`, reload. Check: `curl -s https://<host>/stealth-api/base/announcements?since=0\&limit=1 | grep -o '"chain":"base"'`.
+
+Indexer: no env change needed (defaults STEALTH_ANN_WAIT=3, STEALTH_ANN_QUEUE=32, STEALTH_ANN_PER_CLIENT=2).
