@@ -35,10 +35,10 @@
         <button class="btn" id="btn-keys">Derive my keys</button>
         <p class="note" id="keys-hint">Sign once to create your private keys. No payment, no gas.</p>
         <div id="recv-out" hidden>
-          <div class="box"><div class="lbl">meta-address · quantum-private</div><div class="mono" id="meta"></div></div>
+          <div class="box"><div class="lbl" id="meta-lbl">meta-address</div><div class="mono" id="meta"></div></div>
           <div class="box"><div class="lbl">pay link</div><div class="mono" id="paylink"></div></div>
           <div class="row"><button class="btn ghost" id="copy-link">Copy link</button><button class="btn ghost" id="copy-meta">Copy meta-address</button></div>
-          <p class="note" style="margin-top:12px">Payments to this link can’t be linked to you later, even by a quantum computer.</p>
+          <p class="note" id="meta-pq-note" style="margin-top:12px"></p>
           <details class="note"><summary>Older short link (v1)</summary><div class="mono" id="meta-v1"></div><p>Still works and reaches the same keys, but without the post-quantum layer. Links you shared before keep working.</p></details>
         </div>
         <div class="hint" id="recv-hint"></div>

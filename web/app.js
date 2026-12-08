@@ -2,7 +2,7 @@ import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, 
 import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
 import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, usedCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
-import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits } from "./chains.js";
+import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote } from "./chains.js";
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
@@ -25,6 +25,7 @@ document.querySelectorAll(".tok-sym").forEach(e => e.textContent = SYM);
 document.querySelectorAll(".wd-sym").forEach(e => e.textContent = SYM);
 document.title = "Loophole · " + C.name;
 $("to-meta").placeholder = "st2:" + C.key + ":… or a pay link";
+{ const t = pqReceiveText(C); $("meta-lbl").textContent = t.label; $("meta-pq-note").textContent = t.note; }      // audit 1295 M-2: "quantum-private" only where this chain pays v2 links with the PQ scheme
 const say = (id, msg, cls) => { const e = $(id); e.textContent = msg; e.className = "hint" + (cls ? " " + cls : ""); };
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || "");
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -1021,7 +1022,7 @@ async function doPay(own) {
     const want = token === "TOKEN" ? { stealthPay: STEALTHPAY, stealth: d.stealth, token: USDC, amount: own ? a.send : a.get } : { stealthPay: STEALTHPAY, stealth: d.stealth, token: ETH_TOKEN, amount: a.send };
     const rc = await waitReceipt(tx, x => hasPaid(x, want), token === "TOKEN" && !own);
     if (!rc.ok) throw new Error(rc.unexpected ? "the transaction is mined but the pay contract did not record this payment (tx " + rc.hash + "). Check the explorer." : "the payment reverted: " + tx);
-    say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (m.version === 1 && C.pq ? " Tip: this was an older link; a new link from the receiver makes payments quantum-private." : ""), "ok");
+    say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (pqPayNote(m.version, C) ? " " + pqPayNote(m.version, C) : ""), "ok");      // audit 1295 M-2: a v2 link paid without the PQ layer is said so
     if ($("memo")) $("memo").value = "";
   } catch (e) { say("send-hint", e.message || String(e), "bad"); }
 }
