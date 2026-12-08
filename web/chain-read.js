@@ -24,6 +24,21 @@ export const timeoutSignal = (ms = FETCH_TIMEOUT_MS) => {     // 1101 L-5: no ch
   if (typeof AbortController === "undefined") return undefined;
   const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal;
 };
+/** audit 1296 M-4: wait before retry i (0-based) of a busy indexer answer: Retry-After (1..10 s) x (1 + i/2), at most 12 s, times jitter 0.5..1.5
+ *  (rnd in [0,1)), so many scanners do not retry in step. The caller stops when its total budget (>= 60 s) would be passed. */
+export const retryDelayMs = (i, retryAfter, rnd) => Math.round(Math.min(12, Math.min(10, Math.max(1, retryAfter || 1)) * (1 + i / 2)) * 1000 * (0.5 + rnd));
+export const SCAN_RETRY_BUDGET_MS = 75000;
+/** audit 1296 M-4 / I-4: is this error worth a retry? Busy (503/429), or no answer at all (network error, our own timeout). */
+export const retryable = e => !!e && (e.status === 503 || e.status === 429 || (e.status == null && ["TypeError", "TimeoutError", "AbortError"].includes(e.name)));
+/** audit 1296 I-4 / L-6: checks one /announcements answer against the request: rows is an array, next is an integer that grows when rows
+ *  came back (never below since), and a tail that names a chain names this one. Returns null when fine, else the reason. */
+export function annAnswerProblem(d, since, chainKey) {
+  if (!d || !Array.isArray(d.rows)) return "bad announcements answer";
+  if (d.chain != null && d.chain !== chainKey) return "the index answered for another chain (" + String(d.chain).slice(0, 20) + ")";
+  if (d.rows.length && !(Number.isSafeInteger(d.next) && d.next > since)) return "bad announcements answer (next does not advance)";
+  if (!d.rows.length && d.next != null && !(Number.isSafeInteger(d.next) && d.next >= since)) return "bad announcements answer (next)";
+  return null;
+}
 export const ETH_TOKEN = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";      // the sentinel StealthPay uses for native payments (metadata selector 0xeeeeeeee)
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || "");
 const pad = a => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");

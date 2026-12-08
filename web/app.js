@@ -6,7 +6,7 @@ import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, ass
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
-import { foldRow, getBalances, fetchBatch, authorizationUsed, waitFinal, hasTransfer, hasPaid, hasAuthUsed, recentLogs, logSpanSince, timeoutSignal, TRANSFER_TOPIC, PAID_TOPIC, AUTH_USED_TOPIC, ETH_TOKEN } from "./chain-read.js";
+import { foldRow, getBalances, fetchBatch, authorizationUsed, waitFinal, hasTransfer, hasPaid, hasAuthUsed, recentLogs, logSpanSince, timeoutSignal, TRANSFER_TOPIC, PAID_TOPIC, AUTH_USED_TOPIC, ETH_TOKEN, retryDelayMs, retryable, annAnswerProblem, SCAN_RETRY_BUDGET_MS } from "./chain-read.js";
 
 const C = pickChain(), TOK = C.token, SYM = TOK.symbol, NAT = C.native.symbol;
 const USDC = TOK.address, STEALTHPAY = C.stealthPay, CHAIN_HEX = C.chainHex, API = C.api || "/stealth-api";
@@ -50,8 +50,10 @@ else if (["receive", "payments", "pay"].includes(q.get("tab"))) document.querySe
 
 // ---- wallet (payer path only talks to the wallet's own provider; reads go through our API)
 async function api(path) { const r = await fetch(API + path, { cache: "no-store", signal: timeoutSignal(30000) }); const d = await r.json().catch(() => ({})); if (!r.ok || d.error) throw Object.assign(new Error(d.error || ("api " + r.status)), { status: r.status, retryAfter: Number(r.headers.get("Retry-After")) || 0 }); return d; }
-// audit 1295 M-3: the indexer bounds parallel /announcements builds (503 + Retry-After) and cuts a page by bytes (fewer rows than limit, next = last id): retry the busy answer a few times, keep paging from next
-async function apiRetry(path, tries = 6) { for (let i = 0; ; i++) { try { return await api(path); } catch (e) { if (i >= tries - 1 || !(e && (e.status === 503 || e.status === 429))) throw e; await new Promise(r => setTimeout(r, Math.min(10, Math.max(1, e.retryAfter || 1)) * 1000 * (1 + i / 2))); } } }
+// audit 1295 M-3: the indexer bounds parallel /announcements builds and cuts a page by bytes (fewer rows than limit, next = last id).
+// audit 1296 M-4: a busy answer (503/429), a network error or a timeout is retried with jittered back-off for up to SCAN_RETRY_BUDGET_MS (75 s) in total
+async function apiRetry(path, budgetMs = SCAN_RETRY_BUDGET_MS) { const t0 = Date.now(); for (let i = 0; ; i++) { try { return await api(path); } catch (e) { const w = retryDelayMs(i, e && e.retryAfter, Math.random()); if (!retryable(e) || Date.now() - t0 + w > budgetMs) throw e; await new Promise(r => setTimeout(r, w)); } } }
+let scanCursor = null;      // audit 1296 M-4: where a scan stopped on a busy index (same keys, account, chain): the next Scan continues from there with the rows already checked
 async function wallet(method, params) { return window.ethereum.request({ method, params }); }
 function setAcct(a) {
   const changed = acct && (a || "").toLowerCase() !== acct;
@@ -181,7 +183,7 @@ async function scan() {
   const head = await api("/head");
   if (head.lag != null && head.lag > 50) say("pay-hint", "Index is " + head.lag + " blocks behind the chain; very recent payments may not show yet.", "warn");
   else say("pay-hint", "Reading announcements on " + C.name + "…");
-  const K = keys, A = acct, mine = [], byStealth = new Map(); let n = 0;                      // 1101 I-2: this run works on its own list and its own keys; a changed account discards it
+  const K = keys, A = acct; let mine = [], byStealth = new Map(), n = 0;                      // 1101 I-2: this run works on its own list and its own keys; a changed account discards it
   const check = (id, block, tx, stealth, eph, meta, payer, v) => {
     n++;
     if (!eph || !isHash(tx) || !isAddr(stealth)) return;
@@ -197,9 +199,12 @@ async function scan() {
     }
   };
   let since = 0;
+  const cur = scanCursor; scanCursor = null;
+  const resume = cur && cur.K === K && cur.A === A && cur.chain === C.key && Date.now() - cur.at < 15 * 60000 ? cur : null;      // 1296 M-4: continue a scan the busy index stopped
+  if (resume) { mine = resume.mine; byStealth = resume.byStealth; n = resume.n; since = resume.since; say("pay-hint", "Continuing the last scan from announcement " + since + " (" + n + " already checked)…"); }
   // 1) immutable history pages (static files, cached forever locally); 2) only the tail from the indexer. Old indexers (no manifest) -> paged API.
   let man = null;
-  try { const r = await fetch(API + "/pages/manifest.json", { cache: "no-cache", signal: timeoutSignal() }); if (r.ok) { const m = await r.json(); if (m && m.chain === C.key && m.page_size === 1024 && Number.isInteger(m.full_pages) && m.full_pages >= 0 && m.full_pages <= 100000 && Number.isInteger(m.tail_since_id)) man = m; } } catch {}
+  if (!resume) try { const r = await fetch(API + "/pages/manifest.json", { cache: "no-cache", signal: timeoutSignal() }); if (r.ok) { const m = await r.json(); if (m && m.chain === C.key && m.page_size === 1024 && Number.isInteger(m.full_pages) && m.full_pages >= 0 && m.full_pages <= 100000 && Number.isInteger(m.tail_since_id)) man = m; } } catch {}
   if (man) {
     const rowsOf = await getPages(man);
     for (let k = 0; k < man.full_pages; k++) {
@@ -209,11 +214,17 @@ async function scan() {
     since = man.tail_since_id;
   }
   for (let loops = 0; ; loops++) {
-    if (loops > 50000) throw new Error("The index returned an implausible number of announcements; stopping.");     // 1098 I-3 (1295 M-3: pages cut by bytes hold ~500 PQ rows, hence 50000)
-    const d = await apiRetry("/announcements?since=" + since + "&limit=2000");
-    if (!Array.isArray(d.rows)) throw new Error("bad announcements answer");      // 1159 I-3: checked BEFORE iterating
+    if (loops > 20000) throw new Error("The index returned an implausible number of announcements; stopping.");     // 1098 I-3 (1296 I-4: next must grow, so 20000 pages of ~500 PQ rows = the old 10M-row bound)
+    let d;
+    try { d = await apiRetry("/announcements?since=" + since + "&limit=2000"); }
+    catch (e) {
+      if (!retryable(e)) throw e;
+      scanCursor = { K, A, chain: C.key, since, mine, byStealth, n, at: Date.now() };      // 1296 M-4: keep what was checked; the next Scan resumes from the last next
+      throw new Error("The index is busy right now. " + n + " announcements were checked; press Scan again to continue from there.");
+    }
+    const bad = annAnswerProblem(d, since, C.key); if (bad) throw new Error(bad);      // 1159 I-3: checked BEFORE iterating; 1296 I-4/L-6: next must grow, chain must match
     for (const r of d.rows) { if (r && (r.scheme === 1 || r.scheme === PQ_SCHEME_ID)) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
-    if (n % 2000 === 0 && n) say("pay-hint", n + " announcements checked…");
+    if (loops % 4 === 3) say("pay-hint", n + " announcements checked…");      // 1296 I-4: by page, not by n % 2000 (cut pages rarely hit it)
     if (!d.rows.length || d.next === since) break; since = d.next;
   }
   if (keys !== K) return;                                    // the account changed while scanning: nothing of this run is shown

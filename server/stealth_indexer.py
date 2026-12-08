@@ -13,7 +13,9 @@ API (127.0.0.1:3873, за nginx как /stealth-api/):
   GET /head                                  -> {head, chain_head, lag, count, ts, start, final_block, safe_block, epoch}   (epoch растёт, когда реорг/откат цепи убрал строки: клиент, державший старые, перечитывает)
   GET /announcements?since=<id>&limit=<n>     -> {rows:[{id,block,tx,scheme,stealth,caller,eph,meta,payer,final,verified}], next, final_block, epoch}   (final = block <= final_block: строку реорг уже не уберёт)
                                               аудит 1295 M-3: тело <= STEALTH_ANN_MAX_BODY (~1.5 МБ) -- страница может быть короче limit (тогда more: true), клиент продолжает с since=next;
-                                              больше STEALTH_ANN_MAX_INFLIGHT некэшированных сборок сразу -> 503 + Retry-After
+                                              аудит 1296 M-4: не больше STEALTH_ANN_MAX_INFLIGHT некэшированных сборок сразу; остальные ждут в честной
+                                              очереди FIFO до STEALTH_ANN_WAIT с (очередь <= STEALTH_ANN_QUEUE, на клиента <= STEALTH_ANN_PER_CLIENT), потом 503 + Retry-After;
+                                              страницы-продолжения (since = выданный нами next) кэшируются, одна сборка на ключ (single-flight); хвост несёт "chain"
   Статические страницы истории (nginx, не Python): STEALTH_PAGES_DIR/manifest.json + p<k>.json(.gz), по PAGE_SIZE=1024 строк на страницу
   (id в [k*1024+1, (k+1)*1024]), строка = [id,block,tx,stealth,eph,meta,payer,verified] (verified: 1 = объявил наш StealthPay и квитанция разобрана, а у токеновой строки в ней найден Transfer на объявленную сумму; у строки payETH сумму гарантирует контракт, логи её не показывают; старые страницы без 8-го поля клиент считает «не подтверждено», пока --backfill-paid не перепишет их и не поднимет версию). Страница пишется только когда полная И все её строки
   не новее "финального" блока (реорг-страж их уже не тронет); /announcements?since=tail_since_id отдаёт только хвост.
@@ -90,9 +92,12 @@ MAX_ADDRS = 100
 MAX_THREADS = int(os.environ.get("STEALTH_MAX_THREADS", "64"))
 SOCK_TIMEOUT = float(os.environ.get("STEALTH_SOCK_TIMEOUT", "10"))
 REQ_DEADLINE = float(os.environ.get("STEALTH_REQ_DEADLINE", "30"))   # весь запрос целиком (аудит 1158 F-7); самый долгий законный вызов -- мультикол 20 с
-ANN_CACHE_BYTES = int(os.environ.get("STEALTH_ANN_CACHE_BYTES", str(16 << 20)))   # аудит 1158 F-5: ~12 полных ответов по 1.3 МБ; раньше 256 записей = 300+ МБ
-ANN_MAX_BODY = int(os.environ.get("STEALTH_ANN_MAX_BODY", str(1536 << 10)))     # аудит 1295 M-3: потолок тела /announcements по БАЙТАМ (~1.5 МБ). PQ-строка ~3 КБ JSON: 2000 таких = 6+ МБ; страница режется раньше, next = последний отданный id, клиент продолжает с since=next
-ANN_MAX_INFLIGHT = int(os.environ.get("STEALTH_ANN_MAX_INFLIGHT", "4"))         # аудит 1295 M-3: одновременных НЕкэшированных сборок /announcements; сверх -- 503 + Retry-After (64 потока x ~20 МБ было больше MemoryMax=512M)
+ANN_CACHE_BYTES = int(os.environ.get("STEALTH_ANN_CACHE_BYTES", str(16 << 20)))   # аудит 1158 F-5 (1296 I-3): ~10 полных ответов по 1.5 МБ; раньше 256 записей = 300+ МБ
+ANN_MAX_BODY = max(64 << 10, int(os.environ.get("STEALTH_ANN_MAX_BODY", str(1536 << 10))))     # аудит 1296 I-4: не меньше 64 КБ     # аудит 1295 M-3: потолок тела /announcements по БАЙТАМ (~1.5 МБ). PQ-строка ~3 КБ JSON: 2000 таких = 6+ МБ; страница режется раньше, next = последний отданный id, клиент продолжает с since=next
+ANN_MAX_INFLIGHT = int(os.environ.get("STEALTH_ANN_MAX_INFLIGHT", "4"))         # аудит 1295 M-3: одновременных НЕкэшированных сборок /announcements (64 потока x ~20 МБ было больше MemoryMax=512M)
+ANN_WAIT = min(10.0, max(0.0, float(os.environ.get("STEALTH_ANN_WAIT", "3"))))    # аудит 1296 M-4: сколько секунд запрос ждёт сборку в очереди, прежде чем 503 (было: сразу 503)
+ANN_QUEUE = max(1, int(os.environ.get("STEALTH_ANN_QUEUE", "32")))               # аудит 1296 M-4: ждущих в очереди не больше (каждый держит поток из MAX_THREADS)
+ANN_PER_CLIENT = max(1, int(os.environ.get("STEALTH_ANN_PER_CLIENT", "2")))      # аудит 1296 M-4: ждущих+строящих на одного клиента (ключ nginx $st_ipkey: IPv4 или IPv6 /64)
 _env_rpc = [u.strip() for u in os.environ.get("STEALTH_RPC", "").split(",") if u.strip()]
 RPCS = _env_rpc or [u for u in [os.environ.get(k) for k in CC["rpc_env"]] + CC["rpcs"] if u]
 RPCS = list(dict.fromkeys(RPCS))                                # одинаковые URL -- не два независимых узла
@@ -175,7 +180,41 @@ def rdb():
 _ann_cache = {}                 # (since, limit) -> (ts, body bytes): много клиентов листают одни и те же страницы. Только канонические ключи и потолок по БАЙТАМ (аудит 1158 F-5)
 _ann_lock = threading.Lock()
 _ann_size = [0]                 # байт в _ann_cache
-_ann_build = threading.BoundedSemaphore(max(1, ANN_MAX_INFLIGHT))     # аудит 1295 M-3: сборки ответа /announcements мимо кэша
+_ann_flight = {}                # аудит 1296 M-4: ключ кэша -> Event сборки, которая уже идёт (single-flight: остальные ждут её и берут из кэша)
+_ann_next = {}                  # аудит 1296 M-4: next, которые мы выдали (непустые страницы) -> True; продолжение с такого since кэшируется. Ограничено ANN_NEXT_MAX
+ANN_NEXT_MAX = 8192
+
+
+class FairGate:
+    """аудит 1296 M-4: ANN_MAX_INFLIGHT сборок /announcements; остальные ждут строго по очереди (FIFO, без обгона), не дольше `wait` секунд;
+    в очереди не больше queue_max, у одного клиента не больше per_client запросов (ждущих и строящих). Отказ -> причина (str), допуск -> None."""
+    def __init__(self, slots, queue_max, per_client):
+        self.cv = threading.Condition(); self.free = max(1, slots); self.q = []; self.qmax = queue_max; self.per_max = per_client; self.per = {}
+    def _dec(self, who):
+        n = self.per.get(who, 0) - 1
+        if n > 0: self.per[who] = n
+        else: self.per.pop(who, None)
+    def enter(self, who, wait):
+        with self.cv:
+            if self.per.get(who, 0) >= self.per_max: return "client"
+            if not self.q and self.free > 0:
+                self.free -= 1; self.per[who] = self.per.get(who, 0) + 1; return None
+            if len(self.q) >= self.qmax: return "queue"
+            me = object(); self.q.append(me); self.per[who] = self.per.get(who, 0) + 1
+            end = time.monotonic() + wait
+            while True:
+                if self.q[0] is me and self.free > 0:
+                    self.q.pop(0); self.free -= 1; self.cv.notify_all(); return None
+                left = end - time.monotonic()
+                if left <= 0:
+                    self.q.remove(me); self._dec(who); self.cv.notify_all(); return "wait"
+                self.cv.wait(left)
+    def leave(self, who):
+        with self.cv:
+            self.free += 1; self._dec(who); self.cv.notify_all()
+
+
+_ann_gate = FairGate(ANN_MAX_INFLIGHT, ANN_QUEUE, ANN_PER_CLIENT)
 _small = {}                     # кэш /receipt и /usdc-domain: key -> (ts, obj)
 ANN_TTL = float(os.environ.get("STEALTH_ANN_TTL", "1.5"))
 _count = {"t": 0, "n": 0}       # COUNT(*) на большой таблице дорог: кэш 5 с
@@ -876,12 +915,30 @@ def _small_get(key, ttl, fn):
 def _ann_put(key, now, body):
     if len(body) > ANN_CACHE_BYTES: return          # одна запись больше всего бюджета не кэшируется
     with _ann_lock:
-        if _ann_size[0] + len(body) > ANN_CACHE_BYTES or (key not in _ann_cache and len(_ann_cache) >= ANN_CACHE_ENTRIES):     # аудит 1163 I-1: и по байтам, и по числу записей
-            for k in [k for k, v in _ann_cache.items() if now - v[0] >= ANN_TTL]: _ann_size[0] -= len(_ann_cache.pop(k)[1])
-            if _ann_size[0] + len(body) > ANN_CACHE_BYTES or (key not in _ann_cache and len(_ann_cache) >= ANN_CACHE_ENTRIES): _ann_cache.clear(); _ann_size[0] = 0
-        old = _ann_cache.get(key)
+        old = _ann_cache.pop(key, None)
         if old: _ann_size[0] -= len(old[1])
+        if _ann_size[0] + len(body) > ANN_CACHE_BYTES or len(_ann_cache) >= ANN_CACHE_ENTRIES:     # аудит 1163 I-1: и по байтам, и по числу записей
+            for k in [k for k, v in _ann_cache.items() if now - v[0] >= ANN_TTL]: _ann_size[0] -= len(_ann_cache.pop(k)[1])
+            while _ann_cache and (_ann_size[0] + len(body) > ANN_CACHE_BYTES or len(_ann_cache) >= ANN_CACHE_ENTRIES):   # аудит 1296 M-4: вытесняем самые старые, а не всё сразу
+                _ann_size[0] -= len(_ann_cache.pop(next(iter(_ann_cache)))[1])
         _ann_cache[key] = (now, body); _ann_size[0] += len(body)
+
+
+def _ann_note_next(n):
+    """аудит 1296 M-4: запомнить выданный next (страница с данными): продолжение с него -- общий для всех честных сканеров ключ кэша."""
+    with _ann_lock:
+        _ann_next.pop(n, None); _ann_next[n] = True
+        while len(_ann_next) > ANN_NEXT_MAX: _ann_next.pop(next(iter(_ann_next)))
+
+
+def _ann_cacheable(since, limit):
+    if limit not in (1000, 2000): return False
+    if since % PAGE_SIZE == 0: return True
+    with _ann_lock: return since in _ann_next
+
+
+_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+_CLIENT_KEY = re.compile(r"^[0-9A-Fa-f.:]{1,64}$")
 
 
 class H(BaseHTTPRequestHandler):
@@ -903,6 +960,17 @@ class H(BaseHTTPRequestHandler):
         body = json.dumps({"error": "busy, retry shortly"}, separators=(",", ":")).encode()
         self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store"); self.send_header("Retry-After", str(retry))
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def _client(self):
+        """аудит 1296 M-4: ключ клиента для очереди /announcements. За nginx (пир -- loopback) -- заголовок X-St-Client = $st_ipkey (IPv4 или IPv6 /64);
+        без заголовка все запросы через nginx -- один ключ "proxy" (лимит на клиента тогда не делит, но очередь и ожидание работают)."""
+        peer = self.client_address[0] if self.client_address else ""
+        if peer in _LOOPBACK:
+            h = (self.headers.get("X-St-Client") or "").strip()
+            return h if _CLIENT_KEY.match(h) else "proxy"
+        return ":".join(peer.split(":")[:4]) if ":" in peer else peer
+    def _ann_cached(self, key):
+        with _ann_lock: hit = _ann_cache.get(key)
+        return hit[1] if hit and time.time() - hit[0] < ANN_TTL else None
     def do_GET(self):
         _tl.dl = time.time() + REQ_DEADLINE; _tl.calls = 0
         u = urlparse(self.path); q = parse_qs(u.query)
@@ -923,12 +991,27 @@ class H(BaseHTTPRequestHandler):
                 sq, lq = one("since", "0"), one("limit", "1000")
                 if not (_UINT.match(sq) and _UINT.match(lq)): return self._json(400, {"error": "bad parameter"})
                 since = int(sq); limit = max(1, min(2000, int(lq)))
-                key = (since, limit); now = time.time()
-                canon = since % PAGE_SIZE == 0 and limit in (1000, 2000)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; произвольные смещения не кэшируем
+                key = (since, limit)
+                canon = _ann_cacheable(since, limit)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; since: граница страницы или выданный нами next (1296 M-4); прочие смещения не кэшируем
+                lead = None
                 if canon:
-                    with _ann_lock: hit = _ann_cache.get(key)
-                    if hit and now - hit[0] < ANN_TTL: return self._raw(200, hit[1])
-                if not _ann_build.acquire(blocking=False): return self._busy(1)      # аудит 1295 M-3: не больше ANN_MAX_INFLIGHT сборок сразу; клиент повторит
+                    hit = self._ann_cached(key)
+                    if hit is not None: return self._raw(200, hit)
+                    with _ann_lock:                                   # аудит 1296 M-4: single-flight -- одна сборка на ключ, остальные ждут её
+                        ev = _ann_flight.get(key)
+                        if ev is None: lead = _ann_flight[key] = threading.Event()
+                    if lead is None:
+                        ev.wait(ANN_WAIT + 2)
+                        hit = self._ann_cached(key)
+                        if hit is not None: return self._raw(200, hit)
+                who = self._client()
+                why = _ann_gate.enter(who, ANN_WAIT)                  # аудит 1296 M-4: честная очередь вместо немедленного 503
+                if why is not None:
+                    if lead is not None:
+                        with _ann_lock: _ann_flight.pop(key, None)
+                        lead.set()
+                    return self._busy(2 if why == "client" else 1)
+                now = time.time()
                 try:
                     fb = c.execute("SELECT v FROM meta WHERE k='final_block'").fetchone(); fb = int(fb[0]) if fb else -1
                     ep = c.execute("SELECT v FROM meta WHERE k='epoch'").fetchone()
@@ -939,13 +1022,17 @@ class H(BaseHTTPRequestHandler):
                         if parts and size + len(j) + 1 > ANN_MAX_BODY: cut = True; break      # аудит 1295 M-3: потолок по байтам; хотя бы одна строка уходит всегда (иначе клиент встал бы)
                         parts.append(j); size += len(j) + 1; last = r[0]
                     cur.close()
-                    tail = {"next": last, "final_block": fb if fb >= 0 else None, "epoch": int(ep[0]) if ep else 0}
+                    tail = {"next": last, "final_block": fb if fb >= 0 else None, "epoch": int(ep[0]) if ep else 0, "chain": CHAIN}      # аудит 1296 L-6: клиент сверяет цепь
+                    if parts: _ann_note_next(last)
                     if cut: tail["more"] = True                                  # страница обрезана по байтам: продолжать с since=next (клиент и так листает до пустого ответа)
                     body = b'{"rows":[' + b",".join(parts) + b"]," + json.dumps(tail, separators=(",", ":")).encode()[1:]
                     del parts
                     if canon and since <= c.execute("SELECT COALESCE(MAX(id),0) FROM ann").fetchone()[0]: _ann_put(key, now, body)       # только since в пределах таблицы: пустые ответы за хвостом не копятся (аудит 1163 I-1)
                 finally:
-                    _ann_build.release()
+                    _ann_gate.leave(who)
+                    if lead is not None:
+                        with _ann_lock: _ann_flight.pop(key, None)
+                        lead.set()
                 return self._raw(200, body)
             if route == "known":
                 addr = one("addr").lower()

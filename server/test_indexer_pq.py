@@ -14,10 +14,10 @@ PQ = 0x4C5051
 ok = fail = 0
 
 
-def check(name, cond):
+def check(name, cond, extra=""):
     global ok, fail
     if cond: ok += 1
-    else: fail += 1; print("FAIL", name)
+    else: fail += 1; print("FAIL", name, extra)
 
 
 def load(sp, legacy=None):
@@ -100,17 +100,96 @@ old_cap = m.ANN_MAX_BODY; m.ANN_MAX_BODY = 10
 st, b, _ = get("/announcements?since=5&limit=7"); d = json.loads(b)
 check("M-3 one row always goes out even if it alone is above the cap (no stall)", st == 200 and [r["id"] for r in d["rows"]] == [6] and d["next"] == 6 and d.get("more") is True)
 m.ANN_MAX_BODY = old_cap
-held = [m._ann_build.acquire(blocking=False) for _ in range(m.ANN_MAX_INFLIGHT)]
-st, b, h = get("/announcements?since=7&limit=9")
-check("M-3 with ANN_MAX_INFLIGHT (%d) builds running, another uncached request gets 503 + Retry-After" % m.ANN_MAX_INFLIGHT, all(held) and m.ANN_MAX_INFLIGHT == 4 and st == 503 and h.get("Retry-After") == "1" and json.loads(b).get("error"))
-m._ann_cache.clear(); m._ann_size[0] = 0
-for _ in held: m._ann_build.release()
-st, b, _ = get("/announcements?since=0&limit=2000")
-check("M-3 the permit comes back: the next request is served", st == 200 and json.loads(b)["rows"][0]["id"] == 1)
-held = [m._ann_build.acquire(blocking=False) for _ in range(m.ANN_MAX_INFLIGHT)]
-st, b, _ = get("/announcements?since=0&limit=2000")
-check("M-3 a cached canonical page is still served while builds are saturated", st == 200 and json.loads(b)["rows"][0]["id"] == 1)
-for _ in held: m._ann_build.release()
+# ---- audit 1296 M-4: fair queue instead of an immediate 503, continuation pages cached, single-flight, per-client limit, chain in the tail
+import time
+def get_h(p, hdr):
+    rq = urllib.request.Request("http://127.0.0.1:%d%s" % (srv.server_address[1], p), headers=hdr)
+    try:
+        with urllib.request.urlopen(rq, timeout=30) as r: return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as e: return e.code, e.read(), dict(e.headers)
+def hold(n, who="holder"):
+    return [m._ann_gate.enter(who + str(i), 0) for i in range(n)]
+def unhold(n, who="holder"):
+    for i in range(n): m._ann_gate.leave(who + str(i))
+def clear_cache():
+    with m._ann_lock: m._ann_cache.clear(); m._ann_size[0] = 0
+check("1296 M-4 defaults: 4 builds, wait 3 s, queue 32, 2 per client", m.ANN_MAX_INFLIGHT == 4 and m.ANN_WAIT == 3.0 and m.ANN_QUEUE == 32 and m.ANN_PER_CLIENT == 2)
+m.ANN_WAIT = 0.6
+check("1296 M-4 all builds taken (gate)", hold(m.ANN_MAX_INFLIGHT) == [None] * m.ANN_MAX_INFLIGHT)
+t0 = time.time(); st, b, h = get("/announcements?since=7&limit=9"); dt = time.time() - t0
+check("1296 M-4 with every build taken, an uncached request WAITS (ANN_WAIT) before 503 + Retry-After", st == 503 and h.get("Retry-After") == "1" and json.loads(b).get("error") and 0.5 <= dt < 3, "%.2f" % dt)
+res = {}
+def later(name, p, hdr=None): res[name] = (get_h(p, hdr or {}), time.time())
+th = threading.Thread(target=later, args=("w", "/announcements?since=7&limit=9")); th.start()
+time.sleep(0.2); m._ann_gate.leave("holder0"); th.join()
+check("1296 M-4 a waiting request is served as soon as a build slot frees (no 503)", res["w"][0][0] == 200 and json.loads(res["w"][0][1])["rows"][0]["id"] == 8)
+m._ann_gate.enter("holder0", 0)
+# FIFO across clients: A queued before B is admitted before B
+m.ANN_WAIT = 3.0; res.clear()
+ta = threading.Thread(target=later, args=("A", "/announcements?since=11&limit=9", {"X-St-Client": "10.0.0.1"})); ta.start(); time.sleep(0.15)
+tb = threading.Thread(target=later, args=("B", "/announcements?since=13&limit=9", {"X-St-Client": "10.0.0.2"})); tb.start(); time.sleep(0.15)
+check("1296 M-4 two clients wait in the queue", len(m._ann_gate.q) == 2)
+order = []; orig_leave = m._ann_gate.leave
+def rec_leave(who): order.append(who); orig_leave(who)
+m._ann_gate.leave = rec_leave
+orig_leave("holder0"); ta.join(); tb.join(); m._ann_gate.leave = orig_leave
+check("1296 M-4 FIFO: one free slot serves the queue in arrival order (A, then B on A's slot)", order == ["10.0.0.1", "10.0.0.2"] and res["A"][0][0] == 200 and res["B"][0][0] == 200 and res["A"][1] <= res["B"][1])
+m._ann_gate.enter("holder0", 0)
+# per-client limit: a third concurrent request of one client is refused at once (Retry-After 2), another client still queues
+res.clear(); m.ANN_WAIT = 1.0
+ts = [threading.Thread(target=later, args=("c%d" % i, "/announcements?since=%d&limit=9" % (20 + i), {"X-St-Client": "10.9.9.9"})) for i in range(2)]
+for t_ in ts: t_.start()
+time.sleep(0.15); t0 = time.time(); st, b, h = get_h("/announcements?since=30&limit=9", {"X-St-Client": "10.9.9.9"}); dt = time.time() - t0
+check("1296 M-4 per-client limit: a third concurrent request of the same client is refused at once with Retry-After 2", st == 503 and h.get("Retry-After") == "2" and dt < 0.5)
+for t_ in ts: t_.join()
+check("1296 M-4 the client's first two requests waited their turn (queue), not refused at once", all(res["c%d" % i][0][0] == 503 and res["c%d" % i][0][2].get("Retry-After") == "1" for i in range(2)))
+check("1296 M-4 the per-client count returns to zero", m._ann_gate.per.get("10.9.9.9") is None and not m._ann_gate.q)
+# queue bound
+g0 = m._ann_gate; m._ann_gate = m.FairGate(1, 2, 5); m._ann_gate.enter("h", 0); m.ANN_WAIT = 1.0; res.clear()
+ts = [threading.Thread(target=later, args=("q%d" % i, "/announcements?since=%d&limit=9" % (40 + i), {"X-St-Client": "10.1.1.%d" % i})) for i in range(2)]
+for t_ in ts: t_.start()
+time.sleep(0.15); t0 = time.time(); st, _, h = get_h("/announcements?since=50&limit=9", {"X-St-Client": "10.1.1.9"}); dt = time.time() - t0
+check("1296 M-4 a full queue (ANN_QUEUE) refuses at once with Retry-After 1", st == 503 and h.get("Retry-After") == "1" and dt < 0.5)
+for t_ in ts: t_.join()
+m._ann_gate = g0; unhold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 3.0
+check("1296 M-4 gate back to idle", m._ann_gate.free == m.ANN_MAX_INFLIGHT and not m._ann_gate.per and not m._ann_gate.q)
+# continuation pages: the next we issued is a cache key shared by every scanner; served while every build is taken
+clear_cache(); since, nexts = 0, []
+while True:
+    st, b, _ = get("/announcements?since=%d&limit=2000" % since); d = json.loads(b)
+    if not d["rows"] or d["next"] == since: break
+    since = d["next"]; nexts.append(since)
+check("1296 M-4 the tail says which chain it is (L-6)", d.get("chain") == "base")
+check("1296 M-4 continuation pages (since = an issued next) are cached, including the final empty one", all((n, 2000) in m._ann_cache for n in nexts) and len(nexts) >= 3)
+hold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 0.3
+since, seen2, ok2 = 0, [], True
+while True:
+    st, b, _ = get("/announcements?since=%d&limit=2000" % since)
+    if st != 200: ok2 = False; break
+    d = json.loads(b); seen2 += [r["id"] for r in d["rows"]]
+    if not d["rows"] or d["next"] == since: break
+    since = d["next"]
+check("1296 M-4 a second scanner walks the whole tail from the cache while every build slot is taken", ok2 and seen2 == list(range(1, N_PQ + 1)))
+st, _, _ = get("/announcements?since=%d&limit=2000" % (nexts[0] + 1))
+check("1296 M-4 an arbitrary (never issued) since still needs a build: 503 after the wait", st == 503 and (nexts[0] + 1, 2000) not in m._ann_cache)
+unhold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 3.0
+# single-flight: 6 identical cacheable requests at once -> one build
+clear_cache(); enters = [0]; orig_enter = m._ann_gate.enter
+def counting(who, wait): enters[0] += 1; time.sleep(0.2); return orig_enter(who, wait)
+m._ann_gate.enter = counting; res.clear()
+ts = [threading.Thread(target=later, args=("s%d" % i, "/announcements?since=%d&limit=2000" % nexts[1])) for i in range(6)]
+for t_ in ts: t_.start()
+for t_ in ts: t_.join()
+m._ann_gate.enter = orig_enter
+check("1296 M-4 single-flight: 6 identical requests -> one build, six identical 200 answers", enters[0] == 1 and all(res["s%d" % i][0][0] == 200 for i in range(6)) and len({res["s%d" % i][0][1] for i in range(6)}) == 1 and not m._ann_flight)
+# client key: only a loopback peer may name the client; the value is checked
+class FakeH:
+    _client = m.H._client
+    def __init__(self, peer, hdr): self.client_address = (peer, 1); self.headers = hdr
+check("1296 M-4 client key: loopback + X-St-Client -> header; bad header -> 'proxy'; direct IPv6 -> /64; direct IPv4 header ignored",
+      FakeH("127.0.0.1", {"X-St-Client": "2001:db8:1:2"})._client() == "2001:db8:1:2" and FakeH("127.0.0.1", {"X-St-Client": "a b"})._client() == "proxy"
+      and FakeH("::1", {})._client() == "proxy" and FakeH("2001:db8:1:2:3:4:5:6", {})._client() == "2001:db8:1:2" and FakeH("8.8.8.8", {"X-St-Client": "1.1.1.1"})._client() == "8.8.8.8")
+check("1296 I-4 STEALTH_ANN_MAX_BODY is clamped to >= 64 KB", subprocess.run([sys.executable, "-B", "-c", "import stealth_indexer as s; assert s.ANN_MAX_BODY == 65536"], cwd=HERE, env=dict(os.environ, STEALTH_ANN_MAX_BODY="0"), capture_output=True).returncode == 0)
 st, _, _ = get("/head")
 check("M-3 other routes are not limited by the /announcements permits", st == 200)
 srv.shutdown()

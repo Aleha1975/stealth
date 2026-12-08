@@ -143,7 +143,7 @@ const PRIV = new Uint8Array(32).fill(9), ACC = addressFromPriv(PRIV), A2 = "0x" 
   const scanSrc = src.slice(src.indexOf("async function scan()"), src.indexOf("async function refreshBalances"));
   t("1101 M-1: scan lists the payments (render) BEFORE the balance read, and the read is best effort in pages", scanSrc.indexOf("render()") > 0 && scanSrc.indexOf("render()") < scanSrc.indexOf("await refreshBalances") && /PAGE = 50/.test(src) && /catch \{ if \(t === 0\)/.test(src));
   t("1101 L-3: reads never fall back to the wallet provider unless asked (only the token's domain separator asks)", /const chainRpc = async \(u, init, allowWallet = false\)/.test(src) && (src.match(/\}, true\)/g) || []).length === 1 && /if \(allowWallet\) return walletRpc/.test(src));
-  t("1101 I-2: key derivation and scan are single-flight; a scan works on its own list and keys", /\$\("btn-keys"\)\.addEventListener\("click", once\(/.test(src) && /\$\("btn-scan"\)\.addEventListener\("click", once\(/.test(src) && /const K = keys, A = acct, mine = \[\]/.test(src) && /if \(keys !== K\) return;/.test(src));
+  t("1101 I-2: key derivation and scan are single-flight; a scan works on its own list and keys", /\$\("btn-keys"\)\.addEventListener\("click", once\(/.test(src) && /\$\("btn-scan"\)\.addEventListener\("click", once\(/.test(src) && /const K = keys, A = acct; let mine = \[\], byStealth = new Map\(\), n = 0;/.test(src) && /if \(keys !== K\) return;/.test(src));
   t("1101 L-1/L-2: the withdraw receipt must carry the request's nonce; a confirmation timeout says 'do not send again' and arms a pending guard", /hasAuthUsed\(x, \{ token: USDC, authorizer: w\.stealth, nonce \}\)/.test(src) && /not confirmed yet \(tx/.test(src) && /pendingWd\.set/.test(src) && /AUTH_USED_TOPIC, "0x" \+ padAddr\(w\.stealth\), nonce/.test(src));
   t("1105 L-4: every hop-record writer outside the machine takes the machine's Web Lock", (src.match(/underHopLock\(/g) || []).length >= 5);
   t("1103 L-1: the sweep is recorded BEFORE it is broadcast (runSweep), and an earlier one that is on the network is resumed, not rebuilt", (() => { const z = fs.readFileSync(new URL("../web/zec-return.js", import.meta.url), "utf8"), r = z.slice(z.indexOf("export async function runSweep")); return r.indexOf("d.set(intent)") > 0 && r.indexOf("d.set(intent)") < r.indexOf("await send()") && /resolvePrevIntent/.test(r) && /follow/.test(r) && /sendAndConfirm\(ZC\.lightwalletd/.test(src); })());
@@ -595,7 +595,7 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   const row = (i, n = 8) => [i, 5, "0x" + "ab".repeat(32), "0x" + "cd".repeat(20), "0x02" + "ee".repeat(32), "0x11", null, 1].slice(0, n), man = { page_size: 4 };
   const full = n => [1, 2, 3, 4].map(i => row(i, n));
   t("1159 I-3: a history page is accepted only as an array of exactly page_size rows of 7 or 8 fields with a tx hash and a stealth address", gp(full(8), man) && gp(full(7), man) && !gp(null, man) && !gp({}, man) && !gp(full(8).slice(0, 3), man) && !gp([...full(8), row(5)], man) && !gp([...full(8).slice(0, 3), [1]], man) && !gp([...full(8).slice(0, 3), row(9).map((x, i) => i === 3 ? "nope" : x)], man) && !gp([...full(8).slice(0, 3), "x"], man));
-  t("1159 I-3: a cached page that fails the check is fetched again; a fetched one that fails is an error; scan() tests d.rows is an array BEFORE the for-of", /goodPage\(hit, man\)\) pages\[k\] = hit; else need\.push\(k\)/.test(app) && /if \(!goodPage\(rows, man\)\) throw new Error\("bad history page "/.test(app) && app.indexOf("if (!Array.isArray(d.rows)) throw") > 0 && app.indexOf("if (!Array.isArray(d.rows)) throw") < app.indexOf("for (const r of d.rows)"));
+  t("1159 I-3: a cached page that fails the check is fetched again; a fetched one that fails is an error; scan() tests d.rows is an array BEFORE the for-of", /goodPage\(hit, man\)\) pages\[k\] = hit; else need\.push\(k\)/.test(app) && /if \(!goodPage\(rows, man\)\) throw new Error\("bad history page "/.test(app) && app.indexOf("const bad = annAnswerProblem(d, since, C.key); if (bad) throw") > 0 && app.indexOf("const bad = annAnswerProblem(d, since, C.key); if (bad) throw") < app.indexOf("for (const r of d.rows)"));
   // M-1: run the page's own check() on forged and genuine rows
   const sc = app.slice(app.indexOf("  const check = (id, block"), app.indexOf("  let since = 0;")), T = "0x" + "a".repeat(40);
   const run = rows => { const mine = [], byStealth = new Map(), K = { legacy: null }, A = "0xacct", isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || ""), isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), md = { token: T, amount: 9999n * 10n ** 6n, viewTag: 1 }, decodeMetadata = () => md, checkAnnouncement = (k, eph) => ({ stealth: eph }); let n = 0;
@@ -945,4 +945,42 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   t("1296 L-10: 3b puts rs inside the Argon2id salt, 8 generated words, parameter id, encoding, stated weaker", /salt16 = keccak256\("loophole\/st3\/salt" \|\| account \|\| rs\)/.test(d) && /a2id-m64t3p1/.test(d) && /8 words/.test(d) && /NFKD/.test(d) && /3b is weaker than 3a/.test(d) && /Grover/.test(d));
   t("1296 L-11/L-12: restore-or-create, several m, fingerprint, backup AAD and floor, full re-entry", /Restore my quantum-private link/.test(d) && /several st3 secrets/.test(d) && /fingerprint/.test(d) && /"loophole\/st3\/backup" \|\| v\(1 byte\) \|\| account/.test(d) && /re-enters the full phrase/.test(d) && /not a wallet seed/.test(d));
   t("1296 L-13/I-2/I-3: own st3 keys, labels by matching secret, ek[0:1152], 2^-32, length-prefixed chain, determinism text", /spend3/.test(d) && /older link: limited protection/.test(d) && /ek\[0:1152\]/.test(d) && /2\^-32/.test(d) && /uint8\(len\(chain\)\)/.test(d) && !/the app checks it twice/.test(d) && /loophole\/pq\/v1\/tag/.test(d)); }
+// audit 1296 M-4 / I-4 / L-6: the scan retries a busy index for >= 60 s with jitter, resumes from the last next, and checks each answer
+{ const CR = await import("../web/chain-read.js"), app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const sched = rnd => { let tot = 0, i = 0; for (; tot + CR.retryDelayMs(i, 1, rnd) <= CR.SCAN_RETRY_BUDGET_MS; i++) tot += CR.retryDelayMs(i, 1, rnd); return { tot, i }; };
+  const lo = sched(0), mid = sched(0.5), hi = sched(0.999);
+  t("1296 M-4: retry budget >= 60 s whatever the jitter (was ~10 s), several tries, waits capped", CR.SCAN_RETRY_BUDGET_MS >= 60000 && lo.tot >= 60000 && mid.tot >= 55000 && hi.tot >= 50000 && lo.i >= 8 && CR.retryDelayMs(50, 10, 0.999) <= 18000, JSON.stringify([lo, mid, hi]));
+  t("1296 M-4: jitter spreads retries (0.5x..1.5x) and Retry-After is honoured (1..10 s)", CR.retryDelayMs(0, 1, 0) === 500 && CR.retryDelayMs(0, 1, 0.999) === 1499 && CR.retryDelayMs(0, 4, 0.5) === 4000 && CR.retryDelayMs(0, 99, 0.5) === 10000 && CR.retryDelayMs(0, 0, 0.5) === 1000);
+  t("1296 M-4/I-4: busy, rate-limited, network error and timeout are retried; 400/500 and other errors are not", CR.retryable({ status: 503 }) && CR.retryable({ status: 429 }) && CR.retryable(new TypeError("x")) && CR.retryable(Object.assign(new Error("t"), { name: "TimeoutError" })) && !CR.retryable({ status: 400 }) && !CR.retryable({ status: 500 }) && !CR.retryable(new Error("bad announcements answer")) && !CR.retryable(null));
+  const P = CR.annAnswerProblem;
+  t("1296 I-4/L-6: an answer must have rows, a growing integer next, and this chain", P({ rows: [{}], next: 5, chain: "base" }, 4, "base") === null && P({ rows: [], next: 4 }, 4, "base") === null && P({ rows: [{}], next: 9 }, 4, "base") === null
+    && /another chain/.test(P({ rows: [], next: 4, chain: "rh" }, 4, "base")) && /next/.test(P({ rows: [{}], next: 4 }, 4, "base")) && /next/.test(P({ rows: [{}], next: 3 }, 4, "base")) && /next/.test(P({ rows: [{}], next: "9" }, 4, "base"))
+    && /next/.test(P({ rows: [{}] }, 4, "base")) && /next/.test(P({ rows: [], next: 2 }, 4, "base")) && P({}, 0, "base") === "bad announcements answer" && P(null, 0, "base") === "bad announcements answer");
+  t("1296 M-4: app.js retries by budget with jitter, keeps a cursor on a busy index and resumes from it (same keys, account, chain, < 15 min)",
+    /async function apiRetry\(path, budgetMs = SCAN_RETRY_BUDGET_MS\)/.test(app) && /retryDelayMs\(i, e && e\.retryAfter, Math\.random\(\)\)/.test(app) && /if \(!retryable\(e\) \|\| Date\.now\(\) - t0 \+ w > budgetMs\) throw e;/.test(app)
+    && /scanCursor = \{ K, A, chain: C\.key, since, mine, byStealth, n, at: Date\.now\(\) \};/.test(app) && /cur\.K === K && cur\.A === A && cur\.chain === C\.key && Date\.now\(\) - cur\.at < 15 \* 60000/.test(app) && /if \(!resume\) try \{ const r = await fetch\(API \+ "\/pages\/manifest\.json"/.test(app)
+    && /if \(loops % 4 === 3\) say\("pay-hint"/.test(app) && !/n % 2000 === 0/.test(app) && /loops > 20000/.test(app)); }
+// audit 1296 M-4: run the page's own scan loop against a fake index that goes busy mid-way: the scan stops with a clear message, keeps
+// its cursor, and the next Scan continues from the last next without re-reading or losing rows
+{ const CR = await import("../web/chain-read.js"), app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const loop = app.slice(app.indexOf("  let since = 0;\n  const cur = scanCursor;"), app.indexOf("  if (keys !== K) return;"));
+  const mk = new Function("K", "A", "C", "apiRetry", "retryable", "annAnswerProblem", "PQ_SCHEME_ID", "fetch", "API", "timeoutSignal", "getPages", "say", "state",
+    "let scanCursor = state.cur; return (async () => { let mine = [], byStealth = new Map(), n = 0; const check = (id) => { n++; mine.push(id); };\n" + loop + "\n return { scanCursor, mine, n, since }; })().catch(e => { state.err = e; state.cur = scanCursor; return null; });");
+  const ROWS = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, scheme: 1 }));
+  let busyAt = 6, calls = [];
+  const fakeRetry = async path => { const since = Number(/since=(\d+)/.exec(path)[1]); calls.push(since);
+    if (since === busyAt) throw Object.assign(new Error("busy, retry shortly"), { status: 503 });
+    const rows = ROWS.filter(r => r.id > since).slice(0, 3); return { rows, next: rows.length ? rows[rows.length - 1].id : since, chain: "base" }; };
+  const K = {}, A = "0xa", C = { key: "base" }, state = { cur: null }, says = [];
+  const args = [K, A, C, fakeRetry, CR.retryable, CR.annAnswerProblem, 5001297, async () => ({ ok: false }), "", () => undefined, null, (id, m) => says.push(m), state];
+  const r1 = await mk(...args);
+  t("1296 M-4: a busy index stops the scan with 'press Scan again', keeps the cursor at the last next and the rows read so far", r1 === null && /press Scan again to continue/.test(state.err.message) && state.cur && state.cur.since === 6 && state.cur.n === 6 && state.cur.mine.join() === "1,2,3,4,5,6");
+  busyAt = -1; calls = [];
+  const r2 = await mk(...args);
+  t("1296 M-4: the next Scan resumes from that next (no history pages, no re-read) and ends with every row once", r2 && r2.mine.join() === "1,2,3,4,5,6,7,8,9,10" && r2.n === 10 && calls[0] === 6 && r2.scanCursor === null && says.some(m => /Continuing the last scan from announcement 6/.test(m)));
+  state.cur = { ...r1, K: {}, A, chain: "base", since: 6, mine: [1], byStealth: new Map(), n: 1, at: Date.now() }; calls = [];
+  const r3 = await mk(...args);
+  t("1296 M-4: a cursor of other keys is not used (fresh scan from 0)", r3 && calls[0] === 0 && r3.mine.length === 10);
+  const st4 = { cur: null }, r4 = await mk(K, A, C, async () => ({ rows: [{ id: 1, scheme: 1 }], next: 1, chain: "rh" }), CR.retryable, CR.annAnswerProblem, 5001297, async () => ({ ok: false }), "", () => undefined, null, () => {}, st4);
+  t("1296 L-6: an answer for another chain stops the scan (no rows taken from it)", r4 === null && /another chain/.test(st4.err.message)); }
 console.log(fail ? "FAILED " + fail : "all passed"); process.exit(fail ? 1 : 0);
