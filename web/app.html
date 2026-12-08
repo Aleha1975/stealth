@@ -39,7 +39,7 @@
           <div class="box"><div class="lbl">pay link</div><div class="mono" id="paylink"></div></div>
           <div class="row"><button class="btn ghost" id="copy-link">Copy link</button><button class="btn ghost" id="copy-meta">Copy meta-address</button></div>
           <p class="note" id="meta-pq-note" style="margin-top:12px"></p>
-          <details class="note"><summary>Older short link (v1)</summary><div class="mono" id="meta-v1"></div><p>Still works and reaches the same keys, but without the post-quantum layer. Links you shared before keep working.</p></details>
+          <details class="note"><summary>Older short link (v1)</summary><div class="mono" id="meta-v1"></div><p id="meta-v1-note">Still works and reaches the same keys. Links you shared before keep working.</p></details>
         </div>
         <div class="hint" id="recv-hint"></div>
       </div>
@@ -82,7 +82,7 @@
           <div style="width:120px"><label>token</label><select id="token"><option value="TOKEN"></option><option value="NATIVE"></option></select></div>
         </div>
         <div class="note" id="pay-calc"></div>
-        <label>note for the receiver (optional, encrypted, only they can read it)</label><input id="memo" maxlength="255" placeholder="e.g. invoice 42" autocomplete="off" spellcheck="false">
+        <label>note for the receiver (optional, encrypted for the receiver)</label><input id="memo" maxlength="255" placeholder="e.g. invoice 42" autocomplete="off" spellcheck="false">
         <div class="row"><button class="btn" id="btn-pay">Pay</button></div>
         <div class="hint" id="send-hint"></div>
         <p class="note" id="pay-gas-note">One signature, no gas.</p>

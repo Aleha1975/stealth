@@ -51,14 +51,16 @@ export function appFeesOf(cfg = privateFee, route) {
 }
 /** The one short line that names the fee, for a bps value (20 -> "Loophole fee 0.2%"). */
 export const feeLine = bps => "Loophole fee " + bps / 100 + "%";
-/** audit 1295 M-2: receive-page wording for a chain. The "quantum-private" label and sentence only where the chain's StealthPay pays a v2 link
+/** audit 1295 M-2 / 1296 M-2, L-15: receive-page wording for a chain (label, note, and the "Older short link (v1)" paragraph). The "quantum-private" label and sentence only where the chain's StealthPay pays a v2 link
  *  with the PQ scheme (pq: true); elsewhere the page says the chain still uses the classic scheme. Limits stated as in audit 1295 H-1. */
 export function pqReceiveText(chain) {
   const name = (chain && chain.name) || "this chain";
   if (chain && chain.pq) return { label: "meta-address · quantum-private",
-    note: "Quantum-private: someone who starts from this link or the public chain data can't link payments to you, even with a future quantum computer. Limits: someone who later breaks your wallet's own key can re-create these keys and see these payments, and the funds stay under ordinary ECDSA keys." };
+    note: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your payments list) can't be linked to you by someone who starts from this link and the announcements, even with a future quantum computer. Limits: payments sent to the same keys with the classic scheme (an older v1 link, another chain) are not covered; someone who later breaks your wallet's own key, or gets this key-request signature from you today, can re-create these keys and see these payments; payments made before our view-tag update give a quantum attacker a 1-in-256 hint once withdrawn; the funds stay under ordinary ECDSA keys.",
+    v1note: "Still works and reaches the same keys, but is paid with the classic scheme, without the quantum-private layer. Links you shared before keep working." };
   return { label: "meta-address · classic scheme on " + name,
-    note: name + " still uses the classic stealth scheme: payments to this link are private today, but not protected against a future quantum computer. The same link gets the quantum-private layer once " + name + " is upgraded." };
+    note: name + " still uses the classic stealth scheme: payments to this link are private today, but not protected against a future quantum computer. The same link gets the quantum-private layer once " + name + " is upgraded.",
+    v1note: "Still works and reaches the same keys. On " + name + " both links use the classic scheme. Links you shared before keep working." };   // audit 1296 L-15
 }
 /** audit 1295 M-2: payer-side note for a link of `version` (1 | 2) on `chain`: "" when nothing to say. */
 export function pqPayNote(version, chain) {

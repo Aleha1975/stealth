@@ -25,7 +25,7 @@ document.querySelectorAll(".tok-sym").forEach(e => e.textContent = SYM);
 document.querySelectorAll(".wd-sym").forEach(e => e.textContent = SYM);
 document.title = "Loophole · " + C.name;
 $("to-meta").placeholder = "st2:" + C.key + ":… or a pay link";
-{ const t = pqReceiveText(C); $("meta-lbl").textContent = t.label; $("meta-pq-note").textContent = t.note; }      // audit 1295 M-2: "quantum-private" only where this chain pays v2 links with the PQ scheme
+{ const t = pqReceiveText(C); $("meta-lbl").textContent = t.label; $("meta-pq-note").textContent = t.note; $("meta-v1-note").textContent = t.v1note; }      // audit 1295 M-2: "quantum-private" only where this chain pays v2 links with the PQ scheme
 const say = (id, msg, cls) => { const e = $(id); e.textContent = msg; e.className = "hint" + (cls ? " " + cls : ""); };
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || "");
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };

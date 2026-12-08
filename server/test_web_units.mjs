@@ -915,4 +915,28 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   t("1295 H-1: landing #quantum names the wallet-key limit and the link-only threat model, no unqualified claims left", /starts from your link/.test(q) && /breaks your wallet’s own key/.test(q) && /ECDSA/.test(q) && !/linking it to you needs both broken/.test(land) && !/even by a quantum computer/.test(land) && !/fully quantum[- ]secure\b(?! ?\.)/.test(land.replace(/don’t call it fully quantum-secure/g, "")));
   t("1295 H-1: blueprint 15 has the 15.6.1 limit and the intro / coverage table say what holds", /15\.6\.1<\/span><div><b>Limit: the keys come from the wallet signature\.<\/b>/.test(bp) && /breaks that wallet's own ECDSA key/.test(bp) && /against an attacker who starts from the link and the chain<\/td>/.test(bp) && /st3/.test(bp));
   t("1295 H-1: stealth-pq.js header no longer says linking needs both broken without the limit", !/so linking needs BOTH discrete logs and ML-KEM broken\./.test(pq) && /audit 1295 H-1/.test(pq) && /docs\/pq-seed-v3\.md/.test(pq)); }
+// audit 1296 M-2: no unqualified quantum / "only the receiver can read" claim anywhere a user or reader sees text.
+// Banned outright: phrases that cannot be true against the wallet-key attacker (15.6.1). Conditional: a claim that a quantum attacker
+// cannot link payments must have a limit (threat model "starts from the link", 15.6, the wallet's own key) within 400 characters.
+{ const rdr = f => fs.readFileSync(new URL("../" + f, import.meta.url), "utf8");
+  const files = ["web/index.html", "web/blueprint/index.html", "web/app.html", "web/app.js", "web/chains.js", "web/stealth-pq.js", "web/relay-post.js", "docs/pq-seed-v3.md", "audit/stealthpay-v4-residuals.md"];
+  // src/StealthPay.sol is left out on purpose: its NatSpec is part of the deployed, exact-match verified v4 source and cannot change
+  // without a new deployment; the residuals file records the qualified wording that applies to it.
+  const banned = [/only the receiver can (read|recover|find)/i, /only they can read/i, /only you can (find|read)/i, /even from a future quantum computer/i, /Still private<\/td>/, /Linking needs both\./, /the view tag = s_h\[0\]|view tag = s_h\[0\]\s*[;.]?\s*$/m, /fully quantum[- ]secure(?!\.?["”]? ?(is|are)? ?not)/i];
+  const allowFully = /(don’t|do not|never|not|Never|no) (call it |claim (that )?(the system is )?)?(")?fully quantum[- ]secure/i;
+  const cond = /can['’]?t (be )?(link|tie)|cannot (be )?(link|tie)|can not link|(?<!not )protected against a (future )?quantum computer|needs both broken|linking needs both|still private/gi;
+  const limit = /limit|15\.6|wallet['’]s own (ECDSA )?key|starts? from|starting from|from the link|not covered/i;
+  const hits = [];
+  for (const f of files) { let txt; try { txt = rdr(f); } catch { continue; }
+    for (const re of banned) { const m = txt.match(re); if (m && !(re.source.startsWith("fully") && allowFully.test(txt.slice(Math.max(0, m.index - 60), m.index + 40)))) hits.push(f + ": banned " + JSON.stringify(m[0])); }
+    for (const m of txt.matchAll(cond)) { const w = txt.slice(Math.max(0, m.index - 400), m.index + 400); if (!limit.test(w)) hits.push(f + ": no limit near " + JSON.stringify(txt.slice(m.index - 60, m.index + 40))); } }
+  t("1296 M-2: no banned quantum / 'only the receiver' phrase and every 'cannot link' claim has a limit nearby" + (hits.length ? " -- " + hits.join(" | ") : ""), hits.length === 0);
+  // the guard itself must fire on the old sentences
+  const old = ["a 32-byte shared secret ss that only the receiver can recover.", "<li>Encrypted notes only the receiver can read</li>", "<label>note for the receiver (optional, encrypted, only they can read it)</label>", "so the link to the receiver stays hidden even from a future quantum computer", "<td class=\"ok\">Still private</td>"];
+  t("1296 M-2: the guard catches the sentences the review listed", old.every(o => banned.some(re => re.test(o))));
+  const old2 = "x".repeat(500) + "The payer uses it next to ECDH so a quantum computer cannot link a payment to its receiver." + "x".repeat(500);
+  t("1296 M-2: the guard catches an unqualified 'cannot link'", [...old2.matchAll(cond)].some(m => !limit.test(old2.slice(Math.max(0, m.index - 400), m.index + 400))));
+  const CHm = await import("../web/chains.js"), on = CHm.pqReceiveText(CHAINS.base), off = CHm.pqReceiveText(CHAINS.rh);
+  t("1296 M-2: receive note is limited to PQ-scheme payments, names classic payments, the signature, old tags and ECDSA", /with the quantum-private scheme/.test(on.note) && /classic scheme .* not covered/.test(on.note) && /key-request signature/.test(on.note) && /1-in-256/.test(on.note) && /ECDSA/.test(on.note));
+  t("1296 L-15: the v1 paragraph follows the chain (no post-quantum layer implied on a classic chain)", /classic scheme, without the quantum-private layer/.test(on.v1note) && /both links use the classic scheme/.test(off.v1note) && !/quantum-private layer/.test(off.v1note) && /id="meta-v1-note"/.test(rdr("web/app.html")) && !/without the post-quantum layer/.test(rdr("web/app.html")) && /\$\("meta-v1-note"\)\.textContent = t\.v1note/.test(rdr("web/app.js"))); }
 console.log(fail ? "FAILED " + fail : "all passed"); process.exit(fail ? 1 : 0);
