@@ -2,20 +2,28 @@
    Why: in scheme 1 everything a future quantum computer needs to link a payment to its receiver is public forever (the
    meta-address P_view and every announcement's P_eph): Shor on P_view gives S for every past payment. Here the stealth
    address also depends on an ML-KEM shared secret, so an attacker who starts from the public link and the chain data needs
-   BOTH a discrete log and ML-KEM broken to link a payment.
+   BOTH a discrete log and ML-KEM broken to link a payment (limits below).
    Limit (audit 1295 H-1): every key here, the ML-KEM one included, is derived from one deterministic wallet signature over a
    public request. An attacker who later breaks the receiving WALLET's own ECDSA key (its public key is exposed by any
    transaction) re-creates that signature and with it all keys: every payment and note of that wallet. No ML-KEM break needed.
    Design of an independent ML-KEM seed (link st3): docs/pq-seed-v3.md. Not quantum secure overall.
+   Limit (audit 1296 M-1): payments made before the tag change below carry tag = s_h[0]. Once such a one-time address has
+   signed (every withdrawal does), a quantum attacker gets s_h = dlog(P_stealth) - dlog(P_spend) for each candidate link
+   and so a 1-in-256 test per payment, without breaking ML-KEM. New payments use a separate tag (below) and do not leak this.
    Funds stay ECDSA-controlled (EVM): this protects the payment <-> receiver link, not the money.
 
    Sender:   S = p_eph·P_view (33 bytes, compressed); (ct, ss) = ML-KEM-768.Encaps(kemPub);
-             s_h = keccak256("loophole/pq/v1" || S || ss || keccak256(ct)); P_stealth = P_spend + s_h·G; view tag = s_h[0].
+             s_h = keccak256("loophole/pq/v1" || S || ss || keccak256(ct)); P_stealth = P_spend + s_h·G;
+             view tag = keccak256("loophole/pq/v1/tag" || S || ss || keccak256(ct))[0]   (audit 1296 M-1; was s_h[0]).
    On chain: scheme PQ_SCHEME_ID (0x4C5051), ephemeralPubKey = P_eph(33) || ct(1088) || memoCt (0, or 64/128/256 + 16 bytes).
-   Receiver: S = p_view·P_eph; ss = Decaps(ct); s_h; tag check; then P_spend + s_h·G must hash to the announced address.
-   View tag: from s_h (needs ss), NOT from keccak(S) alone: a tag from the ECDH secret alone would let a quantum attacker who
-   recovered p_view test every announcement against every published meta-address and keep ~1/256 false matches -- enough
-   to re-identify receivers among few users. Cost: one ML-KEM decapsulation (~0.5 ms) per PQ announcement scanned.
+   Receiver: S = p_view·P_eph; ss = Decaps(ct); s_h; tag check (new tag OR the old s_h[0], so payments made before the change
+             are still found; accepting both doubles the false tag passes to ~2/256 and reveals nothing); then P_spend + s_h·G
+             must hash to the announced address.
+   View tag: from (S, ss) under its own label, NOT from keccak(S) alone and NOT a byte of the scalar s_h: a tag from the ECDH
+   secret alone would let a quantum attacker who recovered p_view test every announcement against every published meta-address
+   (~1/256 false matches, enough to re-identify receivers among few users); a byte of s_h is learnable from the public keys
+   once the one-time address signs (M-1 above). The contract does not check the tag. Cost: one ML-KEM decapsulation
+   (~0.5 ms) per PQ announcement scanned.
    Memo: key = keccak256("loophole/memo/v1" || ss || S), nonce = keccak256(ct)[0:24], XChaCha20-Poly1305; plaintext is
    the UTF-8 note (<= 255 bytes) || 0x80 || zeros, padded to 64/128/256 bytes so the ciphertext length hides the note length.
    ML-KEM keys: keygen(d || z) with d = keccak256(r||s || "deepyield-stealth/mlkem-d/v1"), z = keccak256(r||s || ".../mlkem-z/v1")
@@ -32,7 +40,7 @@ const utf8 = s => new TextEncoder().encode(s);
 const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
 const toBig = b => BigInt(hex(b));
 const toBytes32 = n => unhex(n.toString(16).padStart(64, "0"));
-const DOM_SH = utf8("loophole/pq/v1"), DOM_MEMO = utf8("loophole/memo/v1");
+const DOM_SH = utf8("loophole/pq/v1"), DOM_TAG = utf8("loophole/pq/v1/tag"), DOM_MEMO = utf8("loophole/memo/v1");
 
 /** Valid lengths of a PQ ephemeralPubKey blob (same rule as StealthPay._fresh). */
 export const isPqKeyLength = n => n === PQ_KEY_LEN || (n >= PQ_KEY_LEN + MEMO_TAG + 1 && n <= PQ_KEY_LEN + MEMO_BUCKETS[2] + MEMO_TAG);
@@ -86,6 +94,9 @@ export function parseAnyMeta(s) {
 
 // ---- shared secret
 function shOf(S, ss, ct) { return keccak(cat(DOM_SH, S, ss, keccak(ct))); }
+/** View tag (audit 1296 M-1): its own label over the same inputs, so it is not a byte of the scalar s_h. */
+function tagOf(S, ss, ct) { return keccak(cat(DOM_TAG, S, ss, keccak(ct)))[0]; }
+const tagHex = b => "0x" + b.toString(16).padStart(2, "0");
 function memoKeyNonce(S, ss, ct) { return { key: keccak(cat(DOM_MEMO, ss, S)), nonce: keccak(ct).slice(0, 24) }; }
 export function padMemo(text) {
   const b = utf8(text);
@@ -99,7 +110,8 @@ export function unpadMemo(p) {
   return new TextDecoder("utf-8", { fatal: true }).decode(p.slice(0, i));
 }
 
-/** Sender: one-time address for a v2 meta-address. opts: {ephPriv, kemMsg (32 bytes, tests only), memo (string)}.
+/** Sender: one-time address for a v2 meta-address. opts: {ephPriv, kemMsg (32 bytes, tests only), memo (string),
+ *  legacyTag (tests only: build the pre-1296 tag s_h[0] to check that old payments are still found)}.
  *  Returns {stealth, eph (full blob hex: what goes on chain as ephemeralPubKey), ephPub (33-byte hex), viewTag, scheme}. */
 export function deriveForPaymentPQ(metaOrParsed, opts = {}) {
   const m = typeof metaOrParsed === "string" ? parseAnyMeta(metaOrParsed) : metaOrParsed;
@@ -115,7 +127,7 @@ export function deriveForPaymentPQ(metaOrParsed, opts = {}) {
     const { key, nonce } = memoKeyNonce(S, ss, ct);
     memoCt = xchacha20poly1305(key, nonce).encrypt(padMemo(opts.memo));
   }
-  return { stealth: addressOf(P.toRawBytes(true)), eph: hex(cat(ephPub, ct, memoCt)), ephPub: hex(ephPub), viewTag: "0x" + sh[0].toString(16).padStart(2, "0"), scheme: PQ_SCHEME_ID };
+  return { stealth: addressOf(P.toRawBytes(true)), eph: hex(cat(ephPub, ct, memoCt)), ephPub: hex(ephPub), viewTag: tagHex(opts.legacyTag ? sh[0] : tagOf(S, ss, ct)), scheme: PQ_SCHEME_ID };
 }
 
 /** Receiver: does this PQ announcement pay me? keys need viewPriv, spendPub, spendPriv, kemSecret.
@@ -128,7 +140,8 @@ export function checkAnnouncementPQ(keys, ephHex, viewTagHex) {
   let S, ss;
   try { S = secp.getSharedSecret(keys.viewPriv, ephPub, true); ss = ml_kem768.decapsulate(ct, keys.kemSecret); } catch { return null; }
   const sh = shOf(S, ss, ct);
-  if (viewTagHex && sh[0] !== parseInt(viewTagHex, 16)) return null;
+  // New tag (1296 M-1) or the old s_h[0] (payments made before the change). The address check below decides.
+  if (viewTagHex) { const t = parseInt(viewTagHex, 16); if (t !== tagOf(S, ss, ct) && t !== sh[0]) return null; }
   let P; try { P = secp.ProjectivePoint.fromHex(keys.spendPub).add(secp.ProjectivePoint.fromPrivateKey(sh)); } catch { return null; }
   const out = { stealth: addressOf(P.toRawBytes(true)), stealthPriv: hex(toBytes32((toBig(keys.spendPriv) + toBig(sh)) % N)), memo: null, memoError: false };
   if (memoCt.length) {
@@ -142,7 +155,7 @@ export function checkAnnouncementPQ(keys, ephHex, viewTagHex) {
 export function _pqDebug(metaParsed, ephPriv, kemMsg) {
   const S = secp.getSharedSecret(ephPriv, metaParsed.viewPub, true);
   const { cipherText: ct, sharedSecret: ss } = ml_kem768.encapsulate(metaParsed.kemPub, kemMsg);
-  return { S: hex(S), ss: hex(ss), ct: hex(ct), sh: hex(shOf(S, ss, ct)), memoKey: hex(memoKeyNonce(S, ss, ct).key) };
+  return { S: hex(S), ss: hex(ss), ct: hex(ct), sh: hex(shOf(S, ss, ct)), tag: tagHex(tagOf(S, ss, ct)), memoKey: hex(memoKeyNonce(S, ss, ct).key) };
 }
 export { ml_kem768 };
 

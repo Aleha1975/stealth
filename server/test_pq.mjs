@@ -27,12 +27,17 @@ for (const [i, v] of V.entries()) {
   const pm = parseAnyMeta(v.meta_v2);
   const dbg = _pqDebug(pm, unhex(v.eph_priv), unhex(v.kem_m));
   check(`vec${i}: S, ss, s_h`, dbg.S === v.S && dbg.ss === v.ss && dbg.sh === v.sh);
+  check(`vec${i}: 1296 M-1 view tag = keccak("loophole/pq/v1/tag"||S||ss||keccak(ct))[0] (Python), legacy = s_h[0]`, dbg.tag === v.view_tag && v.view_tag_legacy === "0x" + v.sh.slice(2, 4));
   const d = deriveForPaymentPQ(v.meta_v2, { ephPriv: unhex(v.eph_priv), kemMsg: unhex(v.kem_m), memo: v.memo });
   check(`vec${i}: sender blob (eph || ct || memo) byte-identical`, d.eph === v.eph, d.eph.length + " vs " + v.eph.length);
   check(`vec${i}: sender stealth address + view tag`, d.stealth.toLowerCase() === v.stealth && d.viewTag === v.view_tag);
   const r = checkAnnouncementPQ(keys, v.eph, v.view_tag);
   check(`vec${i}: receiver finds it, same private key and memo`, !!r && r.stealth.toLowerCase() === v.stealth && r.stealthPriv === v.stealth_priv && (r.memo ?? "") === v.memo && !r.memoError);
   check(`vec${i}: stealth private key controls the stealth address`, !!r && addressFromPriv(unhex(r.stealthPriv)).toLowerCase() === v.stealth);
+  const rl = checkAnnouncementPQ(keys, v.eph, v.view_tag_legacy);
+  check(`vec${i}: 1296 M-1 backward compat: a payment with the OLD tag s_h[0] is still found`, !!rl && rl.stealth.toLowerCase() === v.stealth && rl.stealthPriv === v.stealth_priv);
+  const dl = deriveForPaymentPQ(v.meta_v2, { ephPriv: unhex(v.eph_priv), kemMsg: unhex(v.kem_m), memo: v.memo, legacyTag: true });
+  check(`vec${i}: legacy sender option reproduces the old tag, same address and blob`, dl.viewTag === v.view_tag_legacy && dl.stealth === d.stealth && dl.eph === d.eph);
 }
 
 // 2) deterministic keys from the ONE wallet signature (no new prompt)
@@ -78,7 +83,24 @@ const O = randKeys();
 check("wrong receiver: v2 not found (with tag / without tag)", checkAnnouncementPQ(O, dv2.eph, dv2.viewTag) === null && (checkAnnouncementPQ(O, dv2.eph, null)?.stealth ?? null) !== dv2.stealth);
 check("same ECDH keys but another ML-KEM key cannot find it", (checkAnnouncementPQ({ ...A, kemSecret: O.kemSecret }, dv2.eph, null)?.stealth ?? null) !== dv2.stealth);
 check("ECDH part alone (classic scheme on the blob) finds nothing", checkAnnouncement(A, dv2.eph, dv2.viewTag) === null && checkAnnouncement(A, dv2.ephPub, dv2.viewTag)?.stealth !== dv2.stealth);
-check("wrong view tag rejected", checkAnnouncementPQ(A, dv2.eph, "0x" + ((parseInt(dv2.viewTag, 16) + 1) & 255).toString(16).padStart(2, "0")) === null);
+// 1296 M-1: the tag is no longer a byte of s_h, and both tags are accepted
+{ const dbg = _pqDebug(p2, unhex("0x" + "07".repeat(32)), unhex("0x" + "09".repeat(32)));
+  const d = deriveForPaymentPQ(m2, { ephPriv: unhex("0x" + "07".repeat(32)), kemMsg: unhex("0x" + "09".repeat(32)) });
+  check("1296 M-1: new payments use the separate tag, not s_h[0]", d.viewTag === dbg.tag);
+  let differ = 0, foundOld = 0, foundNew = 0; const n = 64;
+  for (let i = 0; i < n; i++) { const e = crypto.randomBytes(32), km = crypto.randomBytes(32);
+    const dn = deriveForPaymentPQ(m2, { ephPriv: e, kemMsg: km }), dold = deriveForPaymentPQ(m2, { ephPriv: e, kemMsg: km, legacyTag: true });
+    if (dn.viewTag !== dold.viewTag) differ++;
+    if (checkAnnouncementPQ(A, dn.eph, dn.viewTag)?.stealth === dn.stealth) foundNew++;
+    if (checkAnnouncementPQ(A, dold.eph, dold.viewTag)?.stealth === dold.stealth) foundOld++; }
+  check("1296 M-1: new tag differs from s_h[0] in most payments", differ >= n - 4, differ + "/" + n);
+  check("1296 M-1: scanner finds new-tag and old-tag payments", foundNew === n && foundOld === n, foundNew + "/" + foundOld);
+  // a tag that is neither is refused
+  const bad = [...Array(256).keys()].find(t => t !== parseInt(d.viewTag, 16) && t !== parseInt(dbg.sh.slice(2, 4), 16));
+  check("1296 M-1: a tag matching neither form is refused", checkAnnouncementPQ(A, d.eph, "0x" + bad.toString(16).padStart(2, "0")) === null); }
+{ // of the 256 possible tags exactly the new one and the legacy s_h[0] pass (one value if they happen to be equal)
+  let pass = 0; for (let t = 0; t < 256; t++) if (checkAnnouncementPQ(A, dv2.eph, "0x" + t.toString(16).padStart(2, "0"))) pass++;
+  check("wrong view tag rejected (only the new and the legacy tag pass)", pass >= 1 && pass <= 2 && !!checkAnnouncementPQ(A, dv2.eph, dv2.viewTag), "pass " + pass); }
 check("v1 key given to the PQ checker -> null", checkAnnouncementPQ(A, dv1.ephPub, dv1.viewTag) === null && checkAnnouncementPQ(A, "0x", null) === null && checkAnnouncementPQ(A, "0xzz", null) === null);
 check("tampered ciphertext -> not found", checkAnnouncementPQ(A, flip(dv2.eph, 600), null)?.stealth !== dv2.stealth);
 check("tampered ephemeral key -> not found", (checkAnnouncementPQ(A, flip(dv2.eph, 5), null)?.stealth ?? null) !== dv2.stealth);
@@ -88,7 +110,7 @@ check("off-curve ephemeral key tolerated", checkAnnouncementPQ(A, "0x02" + "ff".
   for (let i = 0; i < n; i++) { const d = deriveForPaymentPQ(parseAnyMeta(metaAddressV2(O, "rh")));
     const S0 = checkAnnouncementPQ(A, d.eph, null); if (S0 && S0.stealth === d.stealth) hits++;
     if (checkAnnouncementPQ(A, d.eph, d.viewTag)) tagPass++; }
-  check("600 foreign PQ announcements: none is ours, tag passes rarely", hits === 0 && tagPass <= 12, "tag passes " + tagPass); }
+  check("600 foreign PQ announcements: none is ours, tag passes rarely (~2/256 with both tags)", hits === 0 && tagPass <= 20, "tag passes " + tagPass); }
 
 // 5) memo
 for (const note of ["hi", "invoice #42 – thanks 🙏", "x".repeat(63), "y".repeat(64), "z".repeat(127), "w".repeat(255)]) {

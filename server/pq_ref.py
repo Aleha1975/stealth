@@ -11,7 +11,9 @@ Scheme (see web/stealth-pq.js header):
             ML-KEM-768 KeyGen_internal(d, z), d = keccak256(rs || "deepyield-stealth/mlkem-d/v1"), z = keccak256(rs || ".../mlkem-z/v1")
   meta v2:  "st2:<chain>:" + base64url_nopad(P_spend || P_view || ek)
   sender:   S = p_eph * P_view (compressed 33); (K, c) = Encaps_internal(ek, m); s_h = keccak256("loophole/pq/v1" || S || K || keccak256(c))
-            P_stealth = P_spend + s_h*G; view tag = s_h[0]; blob = P_eph || c || memoCt
+            P_stealth = P_spend + s_h*G; blob = P_eph || c || memoCt
+            view tag = keccak256("loophole/pq/v1/tag" || S || K || keccak256(c))[0]   (audit 1296 M-1)
+            view_tag_legacy = s_h[0] (payments made before 1296; the receiver accepts either tag)
   memo:     key = keccak256("loophole/memo/v1" || K || S), nonce = keccak256(c)[:24], XChaCha20-Poly1305(pad(note)), pad = note || 0x80 || 0.. to 64/128/256
 """
 import base64, json
@@ -47,6 +49,10 @@ def unpad(p: bytes) -> str:
     return q[:-1].decode()
 
 
+def tag_of(S: bytes, K: bytes, c: bytes) -> str:
+    return "0x%02x" % keccak(b"loophole/pq/v1/tag" + S + K + keccak(c))[0]
+
+
 def sender(spend_pub: bytes, view_pub: bytes, ek: bytes, eph_priv: bytes, m: bytes, note: str):
     S = PublicKey(view_pub).multiply(eph_priv).format(compressed=True)
     K, c = ML_KEM_768._encaps_internal(ek, m)
@@ -57,20 +63,23 @@ def sender(spend_pub: bytes, view_pub: bytes, ek: bytes, eph_priv: bytes, m: byt
         memo = ChaCha20_Poly1305.new(key=keccak(b"loophole/memo/v1" + K + S), nonce=keccak(c)[:24]).encrypt_and_digest(pad(note))
         memo = memo[0] + memo[1]
     eph_pub = PrivateKey(eph_priv).public_key.format(compressed=True)
-    return {"stealth": addr_of(P), "eph": "0x" + (eph_pub + c + memo).hex(), "view_tag": "0x%02x" % sh[0],
-            "S": "0x" + S.hex(), "ss": "0x" + K.hex(), "sh": "0x" + sh.hex()}
+    return {"stealth": addr_of(P), "eph": "0x" + (eph_pub + c + memo).hex(), "view_tag": tag_of(S, K, c),
+            "view_tag_legacy": "0x%02x" % sh[0], "S": "0x" + S.hex(), "ss": "0x" + K.hex(), "sh": "0x" + sh.hex()}
 
 
-def receiver(spend: bytes, view: bytes, dk: bytes, blob: bytes):
+def receiver(spend: bytes, view: bytes, dk: bytes, blob: bytes, tag: str = None):
+    """Returns None when a tag is given and it matches neither the new nor the legacy tag."""
     eph, c, memo = blob[:33], blob[33:1121], blob[1121:]
     S = PublicKey(eph).multiply(view).format(compressed=True)
     K = ML_KEM_768.decaps(dk, c)
     sh = keccak(b"loophole/pq/v1" + S + K + keccak(c))
+    if tag is not None and tag not in (tag_of(S, K, c), "0x%02x" % sh[0]):
+        return None
     priv = ((int.from_bytes(spend, "big") + int.from_bytes(sh, "big")) % N).to_bytes(32, "big")
     note = None
     if memo:
         note = unpad(ChaCha20_Poly1305.new(key=keccak(b"loophole/memo/v1" + K + S), nonce=keccak(c)[:24]).decrypt_and_verify(memo[:-16], memo[-16:]))
-    return addr_of(PrivateKey(priv).public_key), "0x" + priv.hex(), "0x%02x" % sh[0], note
+    return addr_of(PrivateKey(priv).public_key), "0x" + priv.hex(), tag_of(S, K, c), note
 
 
 def main():
@@ -83,8 +92,9 @@ def main():
         eph_priv = keccak(b"pq vector eph %d" % i)
         m = keccak(b"pq vector kem m %d" % i)
         s = sender(sp, vp, ek, eph_priv, m, note)
-        st, priv, tag, got = receiver(spend, view, dk, bytes.fromhex(s["eph"][2:]))
+        st, priv, tag, got = receiver(spend, view, dk, bytes.fromhex(s["eph"][2:]), s["view_tag"])
         assert st == s["stealth"] and tag == s["view_tag"] and (got or "") == note, "self-check failed"
+        assert receiver(spend, view, dk, bytes.fromhex(s["eph"][2:]), s["view_tag_legacy"])[0] == st, "legacy tag not accepted"
         assert len(bytes.fromhex(s["eph"][2:])) in (1121, 1121 + 80, 1121 + 144, 1121 + 272)
         out.append({"rs": "0x" + rs.hex(), "spend_priv": "0x" + spend.hex(), "view_priv": "0x" + view.hex(),
                     "kem_pub_keccak": "0x" + keccak(ek).hex(), "kem_secret_keccak": "0x" + keccak(dk).hex(),

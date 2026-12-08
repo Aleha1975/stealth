@@ -80,6 +80,7 @@ try {
     check("pq vec" + i + ": sender blob, address, tag", d.eph === v.eph && d.stealth.toLowerCase() === v.stealth && d.viewTag === v.view_tag);
     const r = checkAnnouncementPQ(pk, v.eph, v.view_tag);
     check("pq vec" + i + ": receiver key and memo", !!r && r.stealthPriv === v.stealth_priv && (r.memo ?? "") === v.memo);
+    check("pq vec" + i + ": payment with the pre-1296 tag s_h[0] still found", checkAnnouncementPQ(pk, v.eph, v.view_tag_legacy)?.stealthPriv === v.stealth_priv);
   }
   {
     const P = pqKeysFromSignature(sig27, account), Q = pqKeysFromSignature(sig0, account);
@@ -97,7 +98,8 @@ try {
     const b = unhex(d.eph); b[b.length - 3] ^= 1; const t = checkAnnouncementPQ(P, hex(b), d.viewTag);
     check("tampered memo rejected, payment still found", !!t && t.stealth === d.stealth && t.memo === null && t.memoError);
     const b2 = unhex(d.eph); b2[700] ^= 1; check("tampered ciphertext: not found", (checkAnnouncementPQ(P, hex(b2), null)?.stealth ?? null) !== d.stealth);
-    check("wrong tag rejected", checkAnnouncementPQ(P, d.eph, "0x" + ((parseInt(d.viewTag, 16) + 1) & 255).toString(16).padStart(2, "0")) === null);
+    { let pass = 0; for (let t = 0; t < 256; t++) if (checkAnnouncementPQ(P, d.eph, "0x" + t.toString(16).padStart(2, "0"))) pass++;
+      check("wrong tag rejected (only the new tag and the pre-1296 s_h[0] pass)", pass >= 1 && pass <= 2); }
     check("abi bytes tail", abiBytesTail("0x" + "ab".repeat(33)) === (33).toString(16).padStart(64, "0") + "ab".repeat(33) + "0".repeat(62) && abiBytesTail(d.eph).length === 64 + Math.ceil(b.length / 32) * 64);
     check("pq length rule", isPqKeyLength(1121) && !isPqKeyLength(1122) && isPqKeyLength(1138) && isPqKeyLength(1393) && !isPqKeyLength(1394) && !isPqKeyLength(33));
     check("pq flag present per chain", typeof CHAINS.rh.pq === "boolean" && typeof CHAINS.base.pq === "boolean");
