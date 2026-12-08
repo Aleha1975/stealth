@@ -204,7 +204,7 @@ check("1298 M-4/L-1 client key: loopback + X-St-Client -> IPv6 /48 or IPv4; miss
 gN = m.FairGate(1, 3, 1)
 check("1298 L-1 without a client key the gate is FIFO only: several unnamed requests queue (no shared cap of 2 for the site)", gN.enter(None, 0) is None and gN.enter(None, 0) == "wait" and not gN.per)
 gN.leave(None)
-check("1298 M-4 page boundaries below the tail start are not canonical (the client reads them as static pages)", m._ann_cacheable(2048, 2000, 2048) and not m._ann_cacheable(1024, 2000, 2048) and not m._ann_cacheable(0, 2000, 2048) and m._ann_cacheable(0, 2000, 0))
+check("1299 M-1 every page boundary inside the table is canonical (since=0, an old tail start, a resumed scan); boundaries past max_id are not", m._ann_cacheable(2048, 2000, 2048) and m._ann_cacheable(1024, 2000, 2048) and m._ann_cacheable(0, 2000, 2048) and m._ann_cacheable(0, 2000, 0) and not m._ann_cacheable(4096, 2000, 2048) and not m._ann_cacheable(1025, 2000, 2048))
 check("1296 I-4 STEALTH_ANN_MAX_BODY is clamped to >= 64 KB", subprocess.run([sys.executable, "-B", "-c", "import stealth_indexer as s; assert s.ANN_MAX_BODY == 65536"], cwd=HERE, env=dict(os.environ, STEALTH_ANN_MAX_BODY="0"), capture_output=True).returncode == 0)
 st, _, _ = get("/head")
 check("M-3 other routes are not limited by the /announcements permits", st == 200)

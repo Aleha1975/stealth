@@ -969,7 +969,7 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
     && /next/.test(P({ rows: [{}] }, 4, "base")) && /next/.test(P({ rows: [], next: 2 }, 4, "base")) && P({}, 0, "base") === "bad announcements answer" && P(null, 0, "base") === "bad announcements answer");
   t("1296 M-4: app.js retries by budget with jitter, keeps a cursor on a busy index and resumes from it (same keys, account, chain, < 15 min)",
     /async function apiRetry\(path, budgetMs = SCAN_RETRY_BUDGET_MS\)/.test(app) && /retryDelayMs\(i, e && e\.retryAfter, Math\.random\(\)\)/.test(app) && /if \(!retryable\(e\) \|\| Date\.now\(\) - t0 \+ w > budgetMs\) throw e;/.test(app)
-    && /scanCursor = \{ K, A, chain: C\.key, since, mine, byStealth, n, at: Date\.now\(\) \};/.test(app) && /cur\.K === K && cur\.A === A && cur\.chain === C\.key && Date\.now\(\) - cur\.at < 15 \* 60000/.test(app) && /if \(!resume\) try \{ const r = await fetch\(API \+ "\/pages\/manifest\.json"/.test(app)
+    && /scanCursor = \{ K, A, chain: C\.key, since: Math\.max\(since, skipTo\), mine, byStealth, n, at: Date\.now\(\) \};/.test(app) && /cur\.K === K && cur\.A === A && cur\.chain === C\.key && Date\.now\(\) - cur\.at < 15 \* 60000/.test(app) && /if \(!resume\) for \(let a = 0; a < 3 && !man; a\+\+\) try \{ if \(a\) await new Promise\(ok => setTimeout\(ok, 1500 \* a\)\); const r = await fetch\(API \+ "\/pages\/manifest\.json"/.test(app)
     && /if \(loops % 4 === 3\) say\("pay-hint"/.test(app) && !/n % 2000 === 0/.test(app) && /loops > 20000/.test(app)); }
 // audit 1296 M-4: run the page's own scan loop against a fake index that goes busy mid-way: the scan stops with a clear message, keeps
 // its cursor, and the next Scan continues from the last next without re-reading or losing rows
@@ -988,7 +988,7 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   t("1296 M-4: a busy index stops the scan with 'press Scan again', keeps the cursor at the last next and the rows read so far", r1 === null && /press Scan again to continue/.test(state.err.message) && state.cur && state.cur.since === 6 && state.cur.n === 6 && state.cur.mine.join() === "1,2,3,4,5,6");
   busyAt = -1; calls = [];
   const r2 = await mk(...args);
-  t("1296 M-4: the next Scan resumes from that next (no history pages, no re-read) and ends with every row once", r2 && r2.mine.join() === "1,2,3,4,5,6,7,8,9,10" && r2.n === 10 && calls[0] === 6 && r2.scanCursor === null && says.some(m => /Continuing the last scan from announcement 6/.test(m)));
+  t("1296 M-4 / 1299 M-1: the next Scan resumes from the page boundary below that next (a canonical key), skips rows already checked and ends with every row once", r2 && r2.mine.join() === "1,2,3,4,5,6,7,8,9,10" && r2.n === 10 && calls[0] === 0 && r2.scanCursor === null && says.some(m => /Continuing the last scan from announcement 6/.test(m)));
   state.cur = { ...r1, K: {}, A, chain: "base", since: 6, mine: [1], byStealth: new Map(), n: 1, at: Date.now() }; calls = [];
   const r3 = await mk(...args);
   t("1296 M-4: a cursor of other keys is not used (fresh scan from 0)", r3 && calls[0] === 0 && r3.mine.length === 10);

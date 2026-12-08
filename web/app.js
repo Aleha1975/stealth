@@ -204,10 +204,11 @@ async function scan() {
   let since = 0;
   const cur = scanCursor; scanCursor = null;
   const resume = cur && cur.K === K && cur.A === A && cur.chain === C.key && Date.now() - cur.at < 15 * 60000 ? cur : null;      // 1296 M-4: continue a scan the busy index stopped
-  if (resume) { mine = resume.mine; byStealth = resume.byStealth; n = resume.n; since = resume.since; say("pay-hint", "Continuing the last scan from announcement " + since + " (" + n + " already checked)…"); }
+  let skipTo = 0;      // 1299 M-1: a resumed scan restarts at the page boundary below its cursor (a canonical, shared key) and skips rows it already checked
+  if (resume) { mine = resume.mine; byStealth = resume.byStealth; n = resume.n; skipTo = resume.since; since = resume.since - (resume.since % 1024); say("pay-hint", "Continuing the last scan from announcement " + skipTo + " (" + n + " already checked)…"); }
   // 1) immutable history pages (static files, cached forever locally); 2) only the tail from the indexer. Old indexers (no manifest) -> paged API.
   let man = null;
-  if (!resume) try { const r = await fetch(API + "/pages/manifest.json", { cache: "no-cache", signal: timeoutSignal() }); if (r.ok) { const m = await r.json(); if (m && m.chain === C.key && m.page_size === 1024 && Number.isInteger(m.full_pages) && m.full_pages >= 0 && m.full_pages <= 100000 && Number.isInteger(m.tail_since_id)) man = m; } } catch {}
+  if (!resume) for (let a = 0; a < 3 && !man; a++) try { if (a) await new Promise(ok => setTimeout(ok, 1500 * a)); const r = await fetch(API + "/pages/manifest.json", { cache: "no-cache", signal: timeoutSignal() }); if (r.ok) { const m = await r.json(); if (m && m.chain === C.key && m.page_size === 1024 && Number.isInteger(m.full_pages) && m.full_pages >= 0 && m.full_pages <= 100000 && Number.isInteger(m.tail_since_id)) man = m; } } catch {}
   if (man) {
     const rowsOf = await getPages(man);
     for (let k = 0; k < man.full_pages; k++) {
@@ -222,11 +223,11 @@ async function scan() {
     try { d = await apiRetry("/announcements?since=" + since + "&limit=2000"); }
     catch (e) {
       if (!retryable(e)) throw e;
-      scanCursor = { K, A, chain: C.key, since, mine, byStealth, n, at: Date.now() };      // 1296 M-4: keep what was checked; the next Scan resumes from the last next
+      scanCursor = { K, A, chain: C.key, since: Math.max(since, skipTo), mine, byStealth, n, at: Date.now() };      // 1299 M-1: never behind rows already checked      // 1296 M-4: keep what was checked; the next Scan resumes from the last next
       throw new Error("The index is busy right now. " + n + " announcements were checked; press Scan again to continue from there.");
     }
     const bad = annAnswerProblem(d, since, C.key); if (bad) throw new Error(bad);      // 1159 I-3: checked BEFORE iterating; 1296 I-4/L-6: next must grow, chain must match
-    for (const r of d.rows) { if (r && (r.scheme === 1 || r.scheme === PQ_SCHEME_ID)) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
+    for (const r of d.rows) { if (r && Number(r.id) > skipTo && (r.scheme === 1 || r.scheme === PQ_SCHEME_ID)) check(r.id, r.block, r.tx, r.stealth, r.eph, r.meta, r.payer, r.verified); }
     if (loops % 4 === 3) say("pay-hint", n + " announcements checked…");      // 1296 I-4: by page, not by n % 2000 (cut pages rarely hit it)
     if (!d.rows.length || d.next === since) break; since = d.next;
   }

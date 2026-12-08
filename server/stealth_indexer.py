@@ -943,10 +943,11 @@ def _ann_note_next(n):
         while len(_ann_next) > ANN_NEXT_MAX: _ann_next.pop(next(iter(_ann_next)))
 
 
-def _ann_cacheable(since, limit, tail0=0):
-    """аудит 1298 M-4: граница страницы -- только начиная с начала хвоста tail0 (= full_pages * PAGE_SIZE манифеста; 0 без страниц): полные страницы клиент берёт статикой."""
+def _ann_cacheable(since, limit, max_id=0):
+    """аудит 1299 M-1: любая граница страницы внутри таблицы (since <= max_id) -- каноническая, как в раунде 3: честный скан с since=0,
+    с tail_since_id старого манифеста или после возобновления всегда идёт в общий класс. Ключей не больше 2 x (max_id/PAGE_SIZE + 1)."""
     if limit not in (1000, 2000): return False
-    if since % PAGE_SIZE == 0 and since >= tail0: return True
+    if since % PAGE_SIZE == 0 and since <= max_id: return True
     with _ann_lock: return since in _ann_next
 
 
@@ -1010,9 +1011,9 @@ class H(BaseHTTPRequestHandler):
                 if not (_UINT.match(sq) and _UINT.match(lq)): return self._json(400, {"error": "bad parameter"})
                 since = int(sq); limit = max(1, min(2000, int(lq)))
                 key = (since, limit)
-                pg = c.execute("SELECT v FROM meta WHERE k='pages'").fetchone()
-                tail0 = int(json.loads(pg[0])["full"]) * PAGE_SIZE if pg else 0
-                canon = _ann_cacheable(since, limit, tail0)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; since: граница страницы или выданный нами next (1296 M-4); прочие смещения не кэшируем
+                mx = c.execute("SELECT MAX(id) FROM ann").fetchone()
+                max_id = int(mx[0]) if mx and mx[0] is not None else 0
+                canon = _ann_cacheable(since, limit, max_id)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; since: граница страницы или выданный нами next (1296 M-4); прочие смещения не кэшируем
                 lead = None
                 if canon:
                     hit = self._ann_cached(key)

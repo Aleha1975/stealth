@@ -98,13 +98,16 @@ needs a client release that signs the fee authorization.
 
 ## Audit 1298 M-4: what /announcements fairness holds against
 
-Requests are split in two classes. Canonical requests (limit 1000 or 2000; since = the tail start after the static
-history pages, or a next the indexer issued from a canonical answer) are cached and built once per key; there are only
-a few such keys at any time, so they cannot be multiplied. They get 3 build slots and a queue of 32, at most 2 per
-client. Every other request gets 1 slot, a queue of 4 and 1 per client. A client is an IPv4 address or an IPv6 /48.
-Bound that holds: any number of hosts or prefixes sending non-canonical requests can only fill the one non-canonical
-slot; honest scans (canonical) are not queued behind them. Residual: a flood of distinct canonical requests is limited
-to the few canonical keys and nginx's per-client rate; followers of a single-flight build still hold server threads
+Requests are split in two classes. Canonical requests (limit 1000 or 2000; since = any page boundary at or below the
+largest row id, or a next the indexer issued from a canonical answer) are cached and built once per key. Canonical keys
+are bounded by about 2 x (max_id / 1024 + 1) page keys plus the issued-next set (ANN_NEXT_MAX); they grow with the table,
+not with the attacker. Honest scans always use canonical keys: a fresh scan starts at 0 or at the manifest's tail start
+(both page boundaries; the manifest read is retried), and a resumed scan restarts at the page boundary below its cursor
+and skips the rows it already checked (audit 1299 M-1). Canonical requests get 3 build slots and a queue of 32, at most
+2 per client. Every other request gets 1 slot, a queue of 4 and 1 per client. A client is an IPv4 address or an IPv6 /48.
+Bound that holds: hosts or prefixes sending non-canonical requests can only fill the one non-canonical slot; honest
+scans are not queued behind them. Residual: a flood over many distinct canonical page keys is limited by the cache,
+single-flight and nginx's per-client rate; followers of a single-flight build still hold server threads
 while they wait (1298 L-13, open). Without the nginx `X-St-Client` line the indexer falls back to FIFO without a
 per-client share and logs one WARN line.
 
