@@ -1018,6 +1018,7 @@ async function doPay(own) {
     const pq = m.version === 2 && !!C.pq;                         // v2 link on a chain with StealthPay v4: hybrid ECDH + ML-KEM (quantum-private); otherwise scheme 1 with the same spend/view keys
     if (memo && !pq) throw new Error(m.version === 2 ? "Encrypted notes need quantum-private payments, which are not enabled on " + C.name + " yet. Clear the note to pay." : "This is an older (v1) link: it cannot carry an encrypted note. Clear the note, or ask the receiver for a new link.");
     await ensureChain();
+    if (pq) await requirePqContract();      // audit 1296 I-7: the hand-kept pq flag is checked against the contract once per session
     const token = $("token").value, a = payAmounts(); if (!a) throw new Error("enter an amount");
     const amount = token === "TOKEN" ? Number(a.send) / unit() : fmtEth(a.send);
     if (a.get <= 0n) throw new Error("the amount is below the network fee");
@@ -1041,6 +1042,14 @@ async function doPay(own) {
     say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (pqPayNote(m.version, C) ? " " + pqPayNote(m.version, C) : ""), "ok");      // audit 1295 M-2: a v2 link paid without the PQ layer is said so
     if ($("memo")) $("memo").value = "";
   } catch (e) { say("send-hint", e.message || String(e), "bad"); }
+}
+/** audit 1296 I-7: chains.js `pq: true` must match a pay contract that knows the hybrid scheme (StealthPay v4 PQ_SCHEME_ID() == 0x4C5051). Read once per session; a mismatch or a revert refuses the payment. */
+let pqChecked = false;
+async function requirePqContract() {
+  if (pqChecked) return;
+  let v = null; try { v = BigInt(await readChain("eth_call", [{ to: STEALTHPAY, data: sel("PQ_SCHEME_ID()") }, "latest"], true)); } catch { v = null; }
+  if (v !== BigInt(PQ_SCHEME_ID)) throw new Error("This page expects quantum-private payments on " + C.name + ", but the pay contract does not confirm it" + (v === null ? " (could not be read)" : "") + ". Nothing was signed. Reload the page and try again.");
+  pqChecked = true;
 }
 const doPayOnce = once(doPay);
 // audit 1296 L-8/L-9: the scheme a link will be paid with is shown under the "to" field as soon as the link parses (this line is not overwritten by the send hints)

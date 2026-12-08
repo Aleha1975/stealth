@@ -998,4 +998,11 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   t("1296 L-8: the note goes into the confirm text / wallet-prompt hint (msg) and under the 'to' field (#to-scheme, set on input)", /note: pqSchemeNote\(m\.version, C\) \}\)/.test(app) && /const msg = \(note \? note \+ " " : ""\) \+ "You send "/.test(app) && /confirm\(msg \+/.test(app) && /id="to-scheme"/.test(html) && /\$\("to-meta"\)\.addEventListener\("input", showScheme\)/.test(app));
   t("1296 L-9: a prefixed link for an unknown chain is detected (st:, st2:, st3:) and refused before anything else in doPay", CHm.unknownChainOfMeta("st2:zz:AAAA") === "zz" && CHm.unknownChainOfMeta("st:zz:0x12") === "zz" && CHm.unknownChainOfMeta("st3:zz:AA") === "zz" && CHm.unknownChainOfMeta("st2:base:AAAA") === null && CHm.unknownChainOfMeta("0x" + "12".repeat(66)) === null
     && app.indexOf("const uk = unknownChainOfMeta(metaIn);") > 0 && app.indexOf("const uk = unknownChainOfMeta(metaIn);") < app.indexOf("const mc = chainOfMeta(metaIn);")); }
+{ const app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const fn = new Function("readChain", "sel", "STEALTHPAY", "PQ_SCHEME_ID", "C", app.slice(app.indexOf("let pqChecked = false;"), app.indexOf("const doPayOnce = once(doPay);")) + "; return requirePqContract;");
+  const selF = x => "0x" + x.length.toString(16), mk = ans => { let n = 0; const f = fn(async () => { n++; if (ans instanceof Error) throw ans; return ans; }, selF, "0x" + "11".repeat(20), 5001297, { name: "Base" }); return { f, n: () => n }; };
+  const good = mk("0x" + (5001297).toString(16).padStart(64, "0")), bad = mk("0x" + "0".repeat(64)), err = mk(new Error("revert"));
+  await good.f(); await good.f();
+  const e1 = await bad.f().then(() => null, e => e.message), e2 = await err.f().then(() => null, e => e.message);
+  t("1296 I-7: the pq flag is checked against PQ_SCHEME_ID() once per session; a mismatch or a failed read refuses before signing", good.n() === 1 && /does not confirm it\. Nothing was signed/.test(e1) && /could not be read/.test(e2) && app.indexOf("if (pq) await requirePqContract();") > 0 && app.indexOf("if (pq) await requirePqContract();") < app.indexOf("for (let tries = 0; ; tries++)")); }
 console.log(fail ? "FAILED " + fail : "all passed"); process.exit(fail ? 1 : 0);
