@@ -147,20 +147,23 @@ function idb() {
 }
 const idbGet = (db, key) => new Promise(res => { try { const q = db.transaction("p").objectStore("p").get(key); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch { res(null); } });
 const idbPut = (db, key, val) => new Promise(res => { try { const t = db.transaction("p", "readwrite"); t.objectStore("p").put(val, key); t.oncomplete = () => res(); t.onerror = () => res(); t.onabort = () => res(); } catch { res(); } });
-// 1159 I-3: a full history page has exactly page_size rows of [id, block, tx, stealth, eph, meta, payer(, verified)]; 7 fields = a page written before the verification field (all its rows count as unverified)
-const goodPage = (rows, man) => Array.isArray(rows) && rows.length === man.page_size && rows.every(r => Array.isArray(r) && (r.length === 7 || r.length === 8) && isHash(r[2]) && isAddr(r[3]));
+// 1159 I-3: a history page is rows of [id, block, tx, stealth, eph, meta, payer(, verified)]; 7 fields = a page written before the verification field (all its rows count as unverified)
+// audit 1298 M-5: page k covers the id range (k*page_size, (k+1)*page_size]; a reorg can delete a row, so a page may hold FEWER rows (ids are never reused). Checked: at most page_size rows,
+// ids are integers that strictly grow and lie inside the page's range (not the row count).
+const goodPage = (rows, man, k) => { if (!Array.isArray(rows) || rows.length > man.page_size || !Number.isInteger(k)) return false; let prev = k * man.page_size;
+  return rows.every(r => { const ok = Array.isArray(r) && (r.length === 7 || r.length === 8) && Number.isInteger(r[0]) && r[0] > prev && r[0] <= (k + 1) * man.page_size && isHash(r[2]) && isAddr(r[3]); if (ok) prev = r[0]; return ok; }); };
 /** Returns k => rows[] for pages 0..full_pages-1; fetches only pages missing from the local cache (6 at a time). */
 async function getPages(man) {
   const db = await idb(), pages = new Array(man.full_pages), key = k => C.key + "|" + k + "|" + man.version;
   const need = [];
-  for (let k = 0; k < man.full_pages; k++) { const hit = db ? await idbGet(db, key(k)) : null; if (goodPage(hit, man)) pages[k] = hit; else need.push(k); }      // 1159 I-3: a cached page that does not look like a full page is fetched again
+  for (let k = 0; k < man.full_pages; k++) { const hit = db ? await idbGet(db, key(k)) : null; if (goodPage(hit, man, k)) pages[k] = hit; else need.push(k); }      // 1159 I-3: a cached page that does not look like a full page is fetched again
   let next = 0;
   const worker = async () => {
     for (;;) {
       const i = next++; if (i >= need.length) return; const k = need[i];
       const r = await fetch(API + "/pages/p" + String(k).padStart(6, "0") + ".json?v=" + man.version, { signal: timeoutSignal(60000) });      // 1109 L-2
       if (!r.ok) throw new Error("history page " + k + " unavailable (" + r.status + ")");
-      const rows = await r.json(); if (!goodPage(rows, man)) throw new Error("bad history page " + k);
+      const rows = await r.json(); if (!goodPage(rows, man, k)) throw new Error("bad history page " + k);
       pages[k] = rows; if (db) await idbPut(db, key(k), rows);
       if (i % 8 === 0) say("pay-hint", "Downloading history " + (man.full_pages - need.length + i + 1) + "/" + man.full_pages + "…");
     }
@@ -180,7 +183,7 @@ const spentKey = (k, eth) => k.toLowerCase() + "|" + (eth ? "ETH" : "TOKEN");
 async function scan() {
   if (!keys) { say("pay-hint", "Derive your keys first (Receive tab).", "bad"); return; }
   if (lostDone.size) { lostDone.clear(); renderHops(); }      // a new Scan retires the old results
-  const head = await api("/head");
+  const head = await api("/head").catch(() => ({}));      // audit 1298 L-12: /head only feeds the lag hint; a busy /head must not stop the scan
   if (head.lag != null && head.lag > 50) say("pay-hint", "Index is " + head.lag + " blocks behind the chain; very recent payments may not show yet.", "warn");
   else say("pay-hint", "Reading announcements on " + C.name + "…");
   const K = keys, A = acct; let mine = [], byStealth = new Map(), n = 0;                      // 1101 I-2: this run works on its own list and its own keys; a changed account discards it
@@ -884,7 +887,8 @@ $("btn-wd").addEventListener("click", once(async () => {
     const sig = signDigest(digest, unhex(hit.stealthPriv));
     say("pay-hint", "Sending through the relayer…");
     const { r, d } = await postRelay(fetch, API + "/relay", { from: w.stealth, to, value: value.toString(), validAfter: "0", validBefore: validBefore.toString(), nonce, v: sig.v, r: sig.r, s: sig.s },
-      { onBusy: m => say("pay-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, w.stealth, nonce) });
+      { onBusy: m => say("pay-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, w.stealth, nonce), validUntil: validBefore })
+      .catch(e => { if (e && e.notSent) pendingWd.delete(w.stealth.toLowerCase()); throw e; });      // audit 1298 M-1: a first-answer pre-send refusal: nothing of this signature is out
     // 1121 L-2: the guard is cleared only by a DEFINITE refusal (400/403/429 JSON, not "already used"). "authorization already used" means an earlier attempt of this same request went through (lost answer, then the retry): follow it like d.used.
     const ans = PW.relayOutcome(r, d);      // 1125 F-3: the same reading of the answer as the fast route
     if (ans.kind === "error") { if (ans.definite) pendingWd.delete(w.stealth.toLowerCase()); throw new Error(ans.message + (ans.config ? PW.CONFIG_NOTE : "")); }      // 1135 L-2: the true reason; the guard stays
@@ -974,13 +978,21 @@ async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord, note
   const typed = receiveTypedData({ token: TOK, chainId: C.chainId, from: acct, stealthPay: STEALTHPAY, amount: raw, validAfter: 0, validBefore, nonce });
   const sig = splitSig(await wallet("eth_signTypedData_v4", [acct, typed]));
   say("send-hint", "Sending through the relayer…");
-  const { r, d: j } = await postRelay(fetch, API + "/relay/pay", {
+  const { r, d: j, retried } = await postRelay(fetch, API + "/relay/pay", {
     token: USDC, amount: raw.toString(), stealth: d.stealth, eph: d.eph, viewTag: d.viewTag, fee: fee.toString(), feeRecipient: feeTo,
     auth: { from: acct, validAfter: "0", validBefore: String(validBefore), v: sig.v, r: sig.r, s: sig.s } },
     { onBusy: m => say("send-hint", m, "warn"), check: () => authorizationUsed(rpcOne, USDC, acct, nonce), validUntil: validBefore });
-  if (isNotFresh(j.error)) throw new NotFreshError("That one-time address was taken before the payment went through.");
-  if (!r.ok || j.error) throw new Error((j.error || "relayer error") + ".");
+  // audit 1298 M-2: after a busy or ambiguous answer, an earlier attempt of THIS signature may be mined: "already used", "stealth address already used", "in progress" and
+  // "still being confirmed" are settled on chain (our own authorization) before anything else; a new signature is asked for only when nothing of ours can be out.
+  if (j.error && (retried || /authorization already used|already in progress|still being confirmed/i.test(j.error))) {
+    let mine; try { mine = await authorizationUsed(rpcOne, USDC, acct, nonce); } catch { mine = undefined; }
+    if (mine === true) j.used = true;
+    else throw new Error("The relayer answered: " + String(j.error).replace(/\.$/, "") + ". An earlier attempt of this payment may still go through" + (mine === false ? "" : " (the chain could not be read)") + ". Do not pay again yet: wait a minute, then check the explorer and your balance.");
+  }
+  else if (isNotFresh(j.error)) throw new NotFreshError("That one-time address was taken before the payment went through.");
+  if (!j.used && (!r.ok || j.error)) throw new Error((j.error || "relayer error") + ".");
   if (j.used) j.hash = await txOfLogs({ address: STEALTHPAY, topics: [PAID_TOPIC, "0x" + padAddr(d.stealth)] }, () => true);
+  d.paidFee = fee;      // audit 1298 L-2: the receipt check expects the amount net of the fee that was SIGNED, not the one read at page load
   if (!isHash(j.hash)) throw new Error("The relayer answered without a valid transaction hash; check the explorer and your balance before paying again.");
   say("send-hint", "Submitted, tx " + j.hash.slice(0, 12) + "… waiting for the block…");
   return j.hash;
@@ -1027,7 +1039,7 @@ async function doPay(own) {
     let d, tx;
     for (let tries = 0; ; tries++) {
       d = pq ? deriveForPaymentPQ(m, { memo }) : (c => ({ ...c, eph: c.ephPub }))(deriveForPayment(m));
-      say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…" + (pq ? " (quantum-private)" : m.version === 2 ? " (classic: quantum-private payments are not enabled on " + C.name + " yet)" : ""));
+      say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…" + (pq ? " (quantum-private, within the limits shown with the link)" : m.version === 2 ? " (classic: quantum-private payments are not enabled on " + C.name + " yet)" : ""));
       try { tx = await payStealth({ token, amount, raw: a.send, d, own, note: pqSchemeNote(m.version, C) }); break; }      // audit 1296 L-8: the scheme is in the confirmation text and the wallet-prompt hint   // raw = exactly what leaves the wallet, no float round trip
       catch (e) {
         if (!e || !e.notFresh || tries >= (token === "TOKEN" && !own ? 2 : 1)) throw e;
@@ -1036,7 +1048,7 @@ async function doPay(own) {
         else if (!confirm(msg)) throw new Error("Cancelled. Nothing was sent.");
       }
     }
-    const want = token === "TOKEN" ? { stealthPay: STEALTHPAY, stealth: d.stealth, token: USDC, amount: own ? a.send : a.get } : { stealthPay: STEALTHPAY, stealth: d.stealth, token: ETH_TOKEN, amount: a.send };
+    const want = token === "TOKEN" ? { stealthPay: STEALTHPAY, stealth: d.stealth, token: USDC, amount: own ? a.send : a.send - d.paidFee } : { stealthPay: STEALTHPAY, stealth: d.stealth, token: ETH_TOKEN, amount: a.send };
     const rc = await waitReceipt(tx, x => hasPaid(x, want), token === "TOKEN" && !own);
     if (!rc.ok) throw new Error(rc.unexpected ? "the transaction is mined but the pay contract did not record this payment (tx " + rc.hash + "). Check the explorer." : "the payment reverted: " + tx);
     say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (pqPayNote(m.version, C) ? " " + pqPayNote(m.version, C) : ""), "ok");      // audit 1295 M-2: a v2 link paid without the PQ layer is said so

@@ -56,10 +56,10 @@ export const feeLine = bps => "Loophole fee " + bps / 100 + "%";
 export function pqReceiveText(chain) {
   const name = (chain && chain.name) || "this chain";
   if (chain && chain.pq) return { label: "meta-address · quantum-private",
-    note: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your payments list) can't be linked to you by someone who starts from this link and the announcements, even with a future quantum computer. Limits: payments sent to the same keys with the classic scheme (an older v1 link, another chain) are not covered; someone who later breaks your wallet's own key, or gets this key-request signature from you today, can re-create these keys and see these payments; payments made before our view-tag update give a quantum attacker a 1-in-256 hint once withdrawn; the funds stay under ordinary ECDSA keys.",
+    note: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your payments list) can't be linked to you by someone who starts from this link and the announcements, even with a future quantum computer. Limits: payments sent to the same keys with the classic scheme (an older v1 link, another chain) are not covered; someone who later breaks your wallet's own key, or gets this key-request signature from you today, can re-create these keys and see these payments; payments that carry the old view tag (made before our view-tag update, or later from an outdated page) give a quantum attacker, once withdrawn, a 1-in-256 test of whether they belong to a given link; the funds stay under ordinary ECDSA keys.",
     v1note: "Still works and reaches the same keys, but is paid with the classic scheme, without the quantum-private layer. Links you shared before keep working." };
   return { label: "meta-address · classic scheme on " + name,
-    note: name + " still uses the classic stealth scheme: payments to this link are private today, but not protected against a future quantum computer. The same link gets the quantum-private layer once " + name + " is upgraded.",
+    note: name + " still uses the classic stealth scheme: payments to this link cannot be tied to you today by someone who starts from the link and the chain, but are not protected against a future quantum computer. New payments to the same link get the quantum-private layer once " + name + " is upgraded; payments already received stay classic.",
     v1note: "Still works and reaches the same keys. On " + name + " both links use the classic scheme. Links you shared before keep working." };   // audit 1296 L-15
 }
 /** audit 1295 M-2: payer-side note for a link of `version` (1 | 2) on `chain`: "" when nothing to say. */
@@ -73,24 +73,26 @@ export function pqPayNote(version, chain) {
  *  confirmation text and in the hint at the wallet prompt), not only after payment. */
 export function pqSchemeNote(version, chain) {
   const name = (chain && chain.name) || "this chain";
-  if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme).";
+  if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme): it protects who got paid against someone who starts from the link and the chain; the funds stay under ordinary ECDSA keys.";
   if (version === 2) return "Classic scheme: quantum-private payments are not enabled on " + name + " yet.";
   if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
   return "Classic scheme.";
 }
+/** audit 1298 I-7: own keys only ("constructor" or "__proto__" is not a chain). */
+const chainByKey = k => typeof k === "string" && Object.prototype.hasOwnProperty.call(CHAINS, k) ? CHAINS[k] : null;
 /** audit 1296 L-9: the chain key of a prefixed link (st:, st2:, st3:) that this page does not know, else null. Such a link is refused, never paid on the page's own chain. */
 export function unknownChainOfMeta(s) {
   const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
-  return m && !CHAINS[m[1]] ? m[1] : null;
+  return m && !chainByKey(m[1]) ? m[1] : null;
 }
 /** Chain a meta-address was made for (st:<key>:0x... or st2:<key>:...), or null if it has no prefix / unknown prefix. */
 export function chainOfMeta(s) {
   const m = String(s).trim().match(/^st2?:([a-z0-9]+):/);
-  return m && CHAINS[m[1]] ? CHAINS[m[1]] : null;
+  return m ? chainByKey(m[1]) : null;
 }
 export function pickChain(search = (typeof location !== "undefined" ? location.search : "")) {
   const q = new URLSearchParams(search);
-  return CHAINS[q.get("chain")] || chainOfMeta(q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
+  return chainByKey(q.get("chain")) || chainOfMeta(q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
 }
 /** wallet_addEthereumChain parameters. */
 export const addChainParams = c => ({ chainId: c.chainHex, chainName: c.name, nativeCurrency: { name: c.native.name, symbol: c.native.symbol, decimals: c.native.decimals }, rpcUrls: [...new Set([c.rpc, ...(c.rpcs || [])])], blockExplorerUrls: [c.explorer] });

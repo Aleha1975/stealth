@@ -221,7 +221,7 @@ export async function runPart(ctx, amount, delayMs) {
   const auth = signTransferAuth({ chain: ctx.from, priv: ctx.priv, from: ctx.stealth, to: q.depositAddress, value: amount, validBefore, nonce: ctx.randomNonce() });
   say("Sending through the relayer (no gas for you)…");
   if (ctx.onSigned) ctx.onSigned({ auth, depositAddress: q.depositAddress, amount, validBefore });      // from here on the outcome of this transfer may be unknown to us: the caller arms its double-send guard
-  const { r, d } = await postRelay(fetchFn, ctx.api + "/relay", auth, { onBusy: m => say(m), check: ctx.authUsed ? () => ctx.authUsed(ctx.stealth, auth.nonce) : null });
+  const { r, d } = await postRelay(fetchFn, ctx.api + "/relay", auth, { onBusy: m => say(m), check: ctx.authUsed ? () => ctx.authUsed(ctx.stealth, auth.nonce) : null, validUntil: validBefore });
   const o = relayOutcome(r, d);
   if (o.kind === "error") { const e = new Error(o.message); if (o.definite) { e.refused = true; if (ctx.onRefused) ctx.onRefused(); } if (o.config) e.config = true; throw e; }      // refused: nothing left the stealth address
   if (o.kind === "used") {      // an earlier attempt of this same request went through: find its transaction by the authorization nonce, like the standard route

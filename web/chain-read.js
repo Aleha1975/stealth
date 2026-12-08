@@ -29,7 +29,8 @@ export const timeoutSignal = (ms = FETCH_TIMEOUT_MS) => {     // 1101 L-5: no ch
 export const retryDelayMs = (i, retryAfter, rnd) => Math.round(Math.min(12, Math.min(10, Math.max(1, retryAfter || 1)) * (1 + i / 2)) * 1000 * (0.5 + rnd));
 export const SCAN_RETRY_BUDGET_MS = 75000;
 /** audit 1296 M-4 / I-4: is this error worth a retry? Busy (503/429), or no answer at all (network error, our own timeout). */
-export const retryable = e => !!e && (e.status === 503 || e.status === 429 || (e.status == null && ["TypeError", "TimeoutError", "AbortError"].includes(e.name)));
+export const retryable = e => !!e && (e.status === 503 || e.status === 429 || e.status === 502 || e.status === 504 ||      // audit 1298 L-12: an indexer restart (502) or the proxy timeout (504) of an idempotent GET
+  (e.status == null && ["TypeError", "TimeoutError", "AbortError"].includes(e.name)));
 /** audit 1296 I-4 / L-6: checks one /announcements answer against the request: rows is an array, next is an integer that grows when rows
  *  came back (never below since), and a tail that names a chain names this one. Returns null when fine, else the reason. */
 export function annAnswerProblem(d, since, chainKey) {

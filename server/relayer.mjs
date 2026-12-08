@@ -64,7 +64,9 @@ if (STEALTHPAY && PAY_FEE_MIN === 0n) { console.error("STEALTH_RELAY_PAY_FEE_MIN
 const PAY_FEE = BigInt(E.STEALTH_RELAY_PAY_FEE || PAY_FEE_MIN.toString());                       // комиссия, которую предлагает веб (в /relay/stats)
 if (PAY_FEE < PAY_FEE_MIN) { console.error("STEALTH_RELAY_PAY_FEE must be at least STEALTH_RELAY_PAY_FEE_MIN"); process.exit(1); }   // 1132 L-1
 const MAX_PER_PAYER_PER_DAY = Number(E.STEALTH_RELAY_PAY_PER_PAYER || 20);
-const GAS_BUDGET_WEI_PER_DAY = BigInt(E.STEALTH_RELAY_GAS_BUDGET_WEI || "200000000000000");   // 0.0002 ETH/day
+const GAS_BUDGET_WEI_PER_DAY = weiEnv("STEALTH_RELAY_GAS_BUDGET_WEI", 200000000000000n);   // 0.0002 ETH/day; audit 1298 L-3: validated (digits only), a typo stops the start
+// audit 1298 M-3: free (no-fee) relayed withdrawals may reserve at most this share of the daily budget (st.wd counts their reserves, never reconciled down: conservative). Payments keep the rest.
+const WD_FREE_DIV = 2n;
 // audit 1160 L-2: hard ceiling on maxFeePerGas / gasPrice of EVERY transaction we sign (send, replacement, gap fill). Default derived from the budget: one transaction of the largest kind we send
 // (payWithAuthorization ~177k gas, x1.25 pad ~221k, rounded up to CEIL_REF_GAS) may cost at most 1/CEIL_DAY_SHARE of the daily budget even if the fee market spikes. Base 0.0002 ETH/day -> 0.2 gwei
 // (about 10x the usual base fee), RH 0.01 ETH/day -> 10 gwei (about 500x). Above it the relayer answers 503 (nothing charged) instead of signing. Override: STEALTH_RELAY_MAX_FEE_WEI.
@@ -103,7 +105,9 @@ const L1_DEADLINE_MS = Number(E.STEALTH_RELAY_L1_DEADLINE_MS || 8000);          
 const TX_COST_CEIL = weiEnv("STEALTH_RELAY_MAX_TX_COST_WEI", GAS_BUDGET_WEI_PER_DAY / CEIL_DAY_SHARE, 1n, GAS_BUDGET_WEI_PER_DAY);
 const MIN_VALUE = BigInt(E.STEALTH_RELAY_MIN_USDC || "100000");                                  // $0.10 (токен 6 знаков на обеих цепях)
 const FEE_MIN = BigInt(E.STEALTH_RELAY_FEE_MIN || "0");                                          // 0 = комиссия выключена
-// audit 1160 L-3: the withdraw fee is a product decision (off today: the address already paid a StealthPay deposit fee to become "known"). An operator who turns it on as policy can make the relayer refuse to run without it.
+// audit 1160 L-3: the withdraw fee is a product decision (off today). An operator who turns it on as policy can make the relayer refuse to run without it.
+// audit 1298 M-3 (correction): becoming "known" does NOT cost a relayer fee (payToken is paid with the payer's own gas). Free withdrawals are therefore bounded by their own share of the daily budget
+// (WD_FREE_DIV), 3 per address per day, and to != from; they cannot use the share that gasless payments (which pay a fee) rely on. See audit/stealthpay-v4-residuals.md.
 if (E.STEALTH_RELAY_REQUIRE_WITHDRAW_FEE === "1" && FEE_MIN === 0n) { console.error("STEALTH_RELAY_REQUIRE_WITHDRAW_FEE=1 but STEALTH_RELAY_FEE_MIN is 0"); process.exit(1); }
 const MIN_BALANCE_WEI = BigInt(E.STEALTH_RELAY_MIN_BALANCE_WEI || "100000000000000");           // ниже -- отказ + ALERT
 const STUCK_S = Number(E.STEALTH_RELAY_STUCK_S || 60);                                           // нет квитанции за N с -> замена
@@ -179,11 +183,11 @@ const unsure = new Map();                    // ukey (from:nonce) -> { h, nonce,
 const PERSIST_MAX = 10000;                   // audit 1113 M-3: bound of every persisted map
 const lc = s => String(s).toLowerCase();     // audit 1113 L-1: one case for every guard key
 const ukOf = (from, nonce) => lc(from + ":" + nonce);
-export let st = { day: day(), gas: 0n, perFrom: {}, perPayer: {} };   // persisted: only what safety needs (gas, funded sends per address / payer, unsure)
+export let st = { day: day(), gas: 0n, wd: 0n, perFrom: {}, perPayer: {} };   // persisted: only what safety needs (gas, funded sends per address / payer, unsure)
 const bump = (o, k) => { const n = (o[k] || 0) + 1; delete o[k]; o[k] = n; const ks = Object.keys(o); for (let i = 0; i < ks.length - PERSIST_MAX; i++) delete o[ks[i]]; };
 // audit 1113 M-3: the state file is written asynchronously, at most once a second (saveSoon); only the record of an UNSURE send, made just before the send, is written at once (saveNow:
 // restart safety, and bounded by the daily gas budget).
-export const snapshot = () => JSON.stringify({ day: st.day, gas: st.gas.toString(), perFrom: st.perFrom, perPayer: st.perPayer, unsure: [...unsure], feePaid: [...feePaid] });
+export const snapshot = () => JSON.stringify({ day: st.day, gas: st.gas.toString(), wd: st.wd.toString(), perFrom: st.perFrom, perPayer: st.perPayer, unsure: [...unsure], feePaid: [...feePaid] });
 let writing = null, again = false, lastWrite = 0, saveTimer = null, dirty = false, tmpSeq = 0;
 // audit 1116 I-2: every write has its OWN temp file (pid + sequence), the file is fsync'ed before the rename and the directory after it, so a power loss cannot leave an empty state file.
 const writeAtomic = async (data) => {
@@ -237,7 +241,7 @@ export const load = () => {
   for (const [k, v] of Array.isArray(j.unsure) ? j.unsure : []) if (v && HASH_RE.test(v.h) && Date.now() - v.t < DEDUPE_MS) unsure.set(lc(k), { h: v.h, nonce: v.nonce, t: v.t, counted: !!v.counted, alt: capAlt((Array.isArray(v.alt) ? v.alt : []).filter(x => HASH_RE.test(x))), ...recMeta(v) });   // audit 1108 L-1: survives a restart (also across midnight); 1113 L-1: keys lower-cased
   for (const [k, v] of Array.isArray(j.feePaid) ? j.feePaid : []) if (v && HASH_RE.test(v.h) && Date.now() - v.t < DEDUPE_MS) feePaid.set(lc(k), { h: v.h, t: v.t, main: typeof v.main === "string" ? lc(v.main) : null });
   capMap(feePaid, 2000);
-  if (j.day === day()) st = { day: j.day, gas: BigInt(j.gas), perFrom: migFrom(j.perFrom), perPayer: migFrom(j.perPayer) };
+  if (j.day === day()) st = { day: j.day, gas: BigInt(j.gas), wd: j.wd === undefined ? 0n : /^[0-9]{1,40}$/.test(String(j.wd)) ? BigInt(String(j.wd)) : (() => { throw new Error("state: bad wd"); })(), perFrom: migFrom(j.perFrom), perPayer: migFrom(j.perPayer) };   // 1298 M-3: wd absent in older files
 };
 // audit 1160 I-3: one process per state file. The lock file holds the pid; a second process finds a live pid and refuses to start (a stale file of a dead pid is taken over).
 const LOCK_FILE = STATE_FILE + ".lock";
@@ -278,7 +282,7 @@ try {
   load();
   try { for (const f of fs.readdirSync(path.dirname(STATE_FILE))) if (f.startsWith(path.basename(STATE_FILE) + ".") && f.endsWith(".tmp")) fs.unlinkSync(path.join(path.dirname(STATE_FILE), f)); } catch {}   // leftovers of a killed write
 } catch (e) { log("ALERT state load failed", String(e).slice(0, 80), "-- refusing to start"); console.error("state load failed; refusing to start"); process.exit(1); }
-const roll = () => { if (st.day !== day()) { st = { day: day(), gas: 0n, perFrom: {}, perPayer: {} }; saveSoon(); } };
+const roll = () => { if (st.day !== day()) { st = { day: day(), gas: 0n, wd: 0n, perFrom: {}, perPayer: {} }; saveSoon(); } };
 const inflight = new Set();                 // from-адреса, обрабатываемые прямо сейчас
 // audit 1087 L-4a: поправки к суточному счётчику применяются только к тому дню, в котором сделан резерв (после полуночи новый день не «прощает» чужие траты)
 const adj = (d0, delta) => { if (st.day === d0) { st.gas += delta; if (st.gas < 0n) st.gas = 0n; } };
@@ -794,6 +798,7 @@ export async function relay(b, ip, ctx = {}) {
   if (!b || typeof b !== "object" || !isAddress(b.from || "") || !isAddress(b.to || "")) throw early("bad request");   // cheap shape checks first (audit 1099 M-2)
   if (b.endRecipient && !isAddress(b.endRecipient)) throw early("bad request");
   const from = getAddress(b.from), to = getAddress(b.to);
+  if (to === from) throw early("the destination must differ from the address");          // audit 1298 M-3: a withdrawal to itself moves nothing and only spends relayer gas
   // audit 1087 M-3: `to` is a 1Click deposit address for a private withdraw. A client that names the real end recipient (endRecipient) gets it screened too;
   // the web app screens it itself via /relay/screen before signing (sending it here would tell this server who receives the money).
   screen.check({ from, to, feeRecipient: account.address, ...(b.endRecipient ? { endRecipient: getAddress(b.endRecipient) } : {}) }, ip);      // before any RPC / counters / gas
@@ -819,6 +824,7 @@ export async function relay(b, ip, ctx = {}) {
   if (dup) return dup;                                                    // audit 1099 L-1 / 1108 M-2: a repeat of an authorization we already sent: the original hash(es), no RPC, no budget touched
   const mainUk = ukOf(from, main.nonce), feeKey = fee ? ukOf(from, fee.nonce) : null, fp = fee ? feePaid.get(feeKey) : null, feeMaybePaid = !!(fp && fp.main === main.nonce && Date.now() - fp.t < DEDUPE_MS);   // audit 1116 L-5
   if (usedSeen.has(mainUk) || (fee && usedSeen.has(feeKey) && !feeMaybePaid)) throw new Refusal("authorization already used", { honest: true, net: true });
+  if (unsure.has(mainUk) || (feeKey && unsure.has(feeKey)) || feeMaybePaid) ctx.sendStarted = true;   // audit 1298 M-1: an earlier send of THIS authorization may be out: never answer `sent: false`
   if (!allowed && sigFails.check(sid)) throw signerLimited();
   const nowS = BigInt(Math.floor(Date.now() / 1000));
   for (const a of fee ? [main, fee] : [main]) { if (a.validBefore <= nowS + 30n) throw new Refusal("authorization expires too soon", { honest: true, net: true }); if (a.validAfter > nowS) throw new Refusal("authorization not valid yet", { honest: true, net: true }); }
@@ -837,7 +843,7 @@ export async function relay(b, ip, ctx = {}) {
   if (st.gas >= GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
   if (!allowed && !rpcBucket.take(ctx.signer)) throw new Refusal("too many requests from this address, try again shortly", { honest: true });   // audit 1108 / 1116 M-2: per-signer admission of RPC-costly work
   inflight.add(from);
-  let reserve = 0n, used = 0n, sent = false; const hashes = {};
+  let reserve = 0n, used = 0n, sent = false, wdRes = false; const hashes = {};
   try {
     const known = await fetch(INDEXER + "/stealth-api/known?addr=" + from, { signal: AbortSignal.timeout(5000) }).then(r => { if (!r.ok) throw new Error("indexer " + r.status); return r.json(); }).catch(e => { throw new Upstream("indexer unavailable: " + String(e && e.message || e).slice(0, 60)); });   // audit 1107 M-1: an indexer outage is not the caller's failure
     if (!known.known) throw new Refusal("not a stealth address paid through Stealth");
@@ -863,7 +869,8 @@ export async function relay(b, ip, ctx = {}) {
     costCeil(est, "withdraw");                                                                // audit 1295 L-11/L-12 (an estimate at admission, audit 1296 L-1)
     // резерв под бюджет суток СИНХРОННО (после последнего await): параллельные заявки видят уже зарезервированное
     if (st.gas + est > GAS_BUDGET_WEI_PER_DAY) throw new Refusal("relayer gas budget for today is spent", { honest: true, net: true });
-    st.gas += est; reserve = est; saveSoon();
+    if (!fee && st.wd + est > GAS_BUDGET_WEI_PER_DAY / WD_FREE_DIV) throw new Refusal("the relayer's daily share for free withdrawals is used up; try tomorrow", { honest: true, net: true });   // audit 1298 M-3
+    st.gas += est; reserve = est; if (!fee) { st.wd += est; wdRes = true; } saveSoon();
     ctx.sendStarted = true;                                                                   // audit 1296 L-7: from here an Upstream may follow a send
     const n = BigInt(calls.length); let left = reserve;
     for (let i = 0; i < calls.length; i++) {                 // комиссия первой; резерв делится поровну между транзакциями
@@ -882,6 +889,7 @@ export async function relay(b, ip, ctx = {}) {
   } catch (e) {
     const err = classifyError(e);                               // audit 1108 M-3: by cause; only demonstrable transport trouble is Upstream
     adj(d0, -(reserve - used));                                 // неотправленная часть резерва возвращается (в том же дне)
+    if (wdRes && st.day === d0) { const back = reserve - used; st.wd = st.wd > back ? st.wd - back : 0n; }   // audit 1298 M-3: the free-withdrawal share gets back what was not sent
     if (!allowed && ((err instanceof Upstream && !sent) || err.net)) rpcBucket.refund(ctx.signer);   // audit 1108: infrastructure trouble is refunded to the key's token bucket; 1120 M-1: so is a refusal that is not the signer's doing (STILL / used)
     if (reserve > 0n || sent) saveSoon();                       // a refusal that changed nothing durable writes nothing
     throw err;
@@ -931,6 +939,7 @@ export async function relayPay(b, ip, ctx = {}) {
   const dup = dedupeGet(dupKey);
   if (dup) return dup;                                                  // audit 1087 M-1 / 1099 L-1 / 1108 M-2: the same (signed) payment already sent: the same hash, also after it was mined; touches no budget
   if (usedSeen.has(uk)) throw new Refusal("authorization already used", { honest: true, net: true });
+  if (unsure.has(uk)) ctx.sendStarted = true;                           // audit 1298 M-1: an earlier send of THIS authorization may be out: never answer `sent: false`
   if (!allowed && sigFails.check(sid)) throw signerLimited();
   const now = BigInt(Math.floor(Date.now() / 1000));
   if (auth.validBefore <= now + 30n) throw new Refusal("authorization expires too soon", { honest: true, net: true });
@@ -960,7 +969,7 @@ export async function relayPay(b, ip, ctx = {}) {
       pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "used", args: [stealth] })]);
     // audit 1161 M-1: anyone can mark an address used for 1 wei (payETH/payToken) and the contract would then refuse this signed payment (NotFresh) -- say so before any gas is spent;
     // the signature is bound to this address, so the payer must sign again for a new one. Not the signer's fault: charged to the network, like other honest refusals.
-    if (spent) throw new Refusal(STEALTH_USED_MSG, { honest: true, net: true });
+    if (spent) throw unsure.has(uk) ? STILL() : new Refusal(STEALTH_USED_MSG, { honest: true, net: true });   // audit 1298 M-2: our own earlier send may be what used it: never "sign again"
     if (onchain.toLowerCase() !== nonce.toLowerCase()) throw new Refusal("payment nonce mismatch");
     if (code) throw new Refusal("destination is a contract");
     if (bw < MIN_BALANCE_WEI) { alertOnce("relayer balance low:", formatEther(bw), "ETH < threshold", formatEther(MIN_BALANCE_WEI)); throw new Refusal("relayer is out of gas funds, try again later", { honest: true, net: true }); }

@@ -520,7 +520,7 @@ export async function runHop(ctx) {
   const known = async raw => { try { return ctx.txKnown ? await ctx.txKnown(txidOf(raw)) : undefined; } catch { return undefined; } };      // true / false / undefined = cannot tell
   const relay = async () => {
     if (st.dry) throw new Error("dry run never calls the relayer");
-    const { r, d } = await postRelay(fetchFn, ctx.api + "/relay", st.auth, { sleep: ctx.sleep, onBusy: m => ctx.onProgress && ctx.onProgress(m), check: ctx.authUsed ? () => ctx.authUsed(st.auth.from, st.auth.nonce) : null });   // 1098 L-3: a 502/504 is settled on chain before any retry
+    const { r, d } = await postRelay(fetchFn, ctx.api + "/relay", st.auth, { sleep: ctx.sleep, onBusy: m => ctx.onProgress && ctx.onProgress(m), check: ctx.authUsed ? () => ctx.authUsed(st.auth.from, st.auth.nonce) : null, validUntil: st.auth.validBefore });   // 1098 L-3: a 502/504 is settled on chain before any retry
     if (d.used) return null;                                     // the relayer did get it: the authorization is used on chain (postRelay read that from the chain)
     if (r.ok && d.hash) { if (!/^0x[0-9a-fA-F]{64}$/.test(String(d.hash))) throw new Error("the relayer answered with a malformed transaction hash; nothing was recorded"); return d.hash; }   // 1105 M-1: never save an unchecked string as the deposit hash
     if (/already used/.test(d.error || "")) {                    // 1105 M-1: the API's words alone prove nothing; the chain must say this nonce is used

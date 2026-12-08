@@ -9,7 +9,7 @@
    Design of an independent ML-KEM seed (link st3): docs/pq-seed-v3.md. Not quantum secure overall.
    Limit (audit 1296 M-1): payments made before the tag change below carry tag = s_h[0]. Once such a one-time address has
    signed (every withdrawal does), a quantum attacker gets s_h = dlog(P_stealth) - dlog(P_spend) for each candidate link
-   and so a 1-in-256 test per payment, without breaking ML-KEM. New payments use a separate tag (below) and do not leak this.
+   and so a 1-in-256 test per payment, without breaking ML-KEM. Payments built by this version use a separate tag (below) and do not leak this; the contract does not check the tag, so an outdated client can still write the old one.
    Funds stay ECDSA-controlled (EVM): this protects the payment <-> receiver link, not the money.
 
    Sender:   S = p_eph·P_view (33 bytes, compressed); (ct, ss) = ML-KEM-768.Encaps(kemPub);

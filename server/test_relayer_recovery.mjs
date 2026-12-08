@@ -524,7 +524,15 @@ for (const [name, hostile] of [["input", { input: EVIL }], ["target", { to: ATTA
   const c = run(e, "pay", { LINGER_MS: "200", PAY_EPH_LEN: "1393" }); const err = await c.wait("error"); await c.exit;
   ok("1296 L-7 a tx-cost-ceiling refusal is marked pre-send (the HTTP answer becomes { error, sent: false } + Retry-After)", err && err.presend === true && err.sendStarted === false, JSON.stringify(err));
   const src = fs.readFileSync(path.join(HERE, "relayer.mjs"), "utf8");
-  ok("1296 L-7 the handler answers sent: false only for a pre-send Upstream before any send started", /if \(e\.presend && !ctx\.sendStarted\) return send\(503, \{ error: msg, sent: false \}, \{ "Retry-After": "60" \}\);/.test(src) && (src.match(/ctx\.sendStarted = true/g) || []).length === 2);
+  ok("1296 L-7 the handler answers sent: false only for a pre-send Upstream before any send started", /if \(e\.presend && !ctx\.sendStarted\) return send\(503, \{ error: msg, sent: false \}, \{ "Retry-After": "60" \}\);/.test(src) && (src.match(/ctx\.sendStarted = true/g) || []).length === 4);
+  ok("1298 M-1 sent: false is decided per AUTHORIZATION: a request whose authorization has an earlier (unsure) send marks sendStarted before any pre-send step",
+    /if \(unsure\.has\(uk\)\) ctx\.sendStarted = true;/.test(src) && src.indexOf("if (unsure.has(uk)) ctx.sendStarted = true;") < src.indexOf("costCeil(est, \"pay\")")
+    && /if \(unsure\.has\(mainUk\) \|\| \(feeKey && unsure\.has\(feeKey\)\) \|\| feeMaybePaid\) ctx\.sendStarted = true;/.test(src) && src.indexOf("feeMaybePaid) ctx.sendStarted = true;") < src.indexOf("costCeil(est, \"withdraw\")"));
+  ok("1298 M-2 a used one-time address while OUR earlier send of this authorization is unsure answers 'still being confirmed', never 'sign again'", /if \(spent\) throw unsure\.has\(uk\) \? STILL\(\) : new Refusal\(STEALTH_USED_MSG/.test(src));
+  ok("1298 M-3 withdrawals to the same address are refused; free withdrawals reserve from their own share (budget / 2), checked and charged together, refunded when not sent, reset daily, persisted",
+    /if \(to === from\) throw early\(/.test(src) && /const WD_FREE_DIV = 2n;/.test(src) && /if \(!fee && st\.wd \+ est > GAS_BUDGET_WEI_PER_DAY \/ WD_FREE_DIV\) throw new Refusal\([^\n]*\n    st\.gas \+= est; reserve = est; if \(!fee\) \{ st\.wd \+= est; wdRes = true; \}/.test(src)
+    && /if \(wdRes && st\.day === d0\) \{ const back = reserve - used; st\.wd = st\.wd > back \? st\.wd - back : 0n; \}/.test(src) && /st = \{ day: day\(\), gas: 0n, wd: 0n,/.test(src) && /wd: st\.wd\.toString\(\)/.test(src));
+  ok("1298 L-3 the daily budget is validated like the ceilings (digits only)", /const GAS_BUDGET_WEI_PER_DAY = weiEnv\("STEALTH_RELAY_GAS_BUDGET_WEI", 200000000000000n\);/.test(src));
   ok("1296 L-4 alertOnce is throttled per cause (two different ALERTs within a minute both appear)", /const alertOnce = \(\.\.\.a\) => \{ const k = String\(a\[0\]\)/.test(src));
   node.srv.close(); }
 { // L-2 / I-1: a receipt without l1Fee on an L1-fee chain keeps the reserve (ALERT); a non-zero operator fee is an ALERT
