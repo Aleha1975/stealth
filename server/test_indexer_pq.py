@@ -114,8 +114,12 @@ def unhold(n, who="holder"):
 def clear_cache():
     with m._ann_lock: m._ann_cache.clear(); m._ann_size[0] = 0
 check("1296 M-4 defaults: 4 builds, wait 3 s, queue 32, 2 per client", m.ANN_MAX_INFLIGHT == 4 and m.ANN_WAIT == 3.0 and m.ANN_QUEUE == 32 and m.ANN_PER_CLIENT == 2)
+check("1298 M-4 two classes: 3 canonical build slots (queue 32, 2 per client) + 1 slot for everything else (queue 4, 1 per client)", m.ANN_CANON_SLOTS == 3 and m._ann_gate.free == 3 and m._ann_gate.qmax == 32 and m._ann_gate.per_max == 2
+      and m._ann_other.free == 1 and m._ann_other.qmax == 4 and m._ann_other.per_max == 1)
+# the FairGate mechanics below (wait, FIFO, per-client share, queue bound) are tested through the handler with BOTH classes on one gate; the split itself is tested after them
+g_other0 = m._ann_other; m._ann_other = m._ann_gate
 m.ANN_WAIT = 0.6
-check("1296 M-4 all builds taken (gate)", hold(m.ANN_MAX_INFLIGHT) == [None] * m.ANN_MAX_INFLIGHT)
+check("1296 M-4 all builds taken (gate)", hold(m.ANN_CANON_SLOTS) == [None] * m.ANN_CANON_SLOTS)
 t0 = time.time(); st, b, h = get("/announcements?since=7&limit=9"); dt = time.time() - t0
 check("1296 M-4 with every build taken, an uncached request WAITS (ANN_WAIT) before 503 + Retry-After", st == 503 and h.get("Retry-After") == "1" and json.loads(b).get("error") and 0.5 <= dt < 3, "%.2f" % dt)
 res = {}
@@ -145,14 +149,15 @@ for t_ in ts: t_.join()
 check("1296 M-4 the client's first two requests waited their turn (queue), not refused at once", all(res["c%d" % i][0][0] == 503 and res["c%d" % i][0][2].get("Retry-After") == "1" for i in range(2)))
 check("1296 M-4 the per-client count returns to zero", m._ann_gate.per.get("10.9.9.9") is None and not m._ann_gate.q)
 # queue bound
-g0 = m._ann_gate; m._ann_gate = m.FairGate(1, 2, 5); m._ann_gate.enter("h", 0); m.ANN_WAIT = 1.0; res.clear()
+g0 = m._ann_gate; m._ann_gate = m._ann_other = m.FairGate(1, 2, 5); m._ann_gate.enter("h", 0); m.ANN_WAIT = 1.0; res.clear()
 ts = [threading.Thread(target=later, args=("q%d" % i, "/announcements?since=%d&limit=9" % (40 + i), {"X-St-Client": "10.1.1.%d" % i})) for i in range(2)]
 for t_ in ts: t_.start()
 time.sleep(0.15); t0 = time.time(); st, _, h = get_h("/announcements?since=50&limit=9", {"X-St-Client": "10.1.1.9"}); dt = time.time() - t0
 check("1296 M-4 a full queue (ANN_QUEUE) refuses at once with Retry-After 1", st == 503 and h.get("Retry-After") == "1" and dt < 0.5)
 for t_ in ts: t_.join()
-m._ann_gate = g0; unhold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 3.0
-check("1296 M-4 gate back to idle", m._ann_gate.free == m.ANN_MAX_INFLIGHT and not m._ann_gate.per and not m._ann_gate.q)
+m._ann_gate = g0; m._ann_other = g0; unhold(m.ANN_CANON_SLOTS); m.ANN_WAIT = 3.0
+check("1296 M-4 gate back to idle", m._ann_gate.free == m.ANN_CANON_SLOTS and not m._ann_gate.per and not m._ann_gate.q)
+m._ann_other = g_other0
 # continuation pages: the next we issued is a cache key shared by every scanner; served while every build is taken
 clear_cache(); since, nexts = 0, []
 while True:
@@ -161,7 +166,7 @@ while True:
     since = d["next"]; nexts.append(since)
 check("1296 M-4 the tail says which chain it is (L-6)", d.get("chain") == "base")
 check("1296 M-4 continuation pages (since = an issued next) are cached, including the final empty one", all((n, 2000) in m._ann_cache for n in nexts) and len(nexts) >= 3)
-hold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 0.3
+hold(m.ANN_CANON_SLOTS); m.ANN_WAIT = 0.3
 since, seen2, ok2 = 0, [], True
 while True:
     st, b, _ = get("/announcements?since=%d&limit=2000" % since)
@@ -171,8 +176,15 @@ while True:
     since = d["next"]
 check("1296 M-4 a second scanner walks the whole tail from the cache while every build slot is taken", ok2 and seen2 == list(range(1, N_PQ + 1)))
 st, _, _ = get("/announcements?since=%d&limit=2000" % (nexts[0] + 1))
-check("1296 M-4 an arbitrary (never issued) since still needs a build: 503 after the wait", st == 503 and (nexts[0] + 1, 2000) not in m._ann_cache)
-unhold(m.ANN_MAX_INFLIGHT); m.ANN_WAIT = 3.0
+check("1298 M-4 an arbitrary (never issued) since is built in the OTHER class while every canonical slot is taken (not cached)", st == 200 and (nexts[0] + 1, 2000) not in m._ann_cache)
+m._ann_other.enter("oth", 0)
+st, _, _ = get("/announcements?since=%d&limit=2000" % (nexts[0] + 2))
+check("1298 M-4 ... and with the other slot taken it waits and gets 503, while canonical pages still come from the cache", st == 503 and get("/announcements?since=%d&limit=2000" % nexts[0])[0] == 200)
+m._ann_other.leave("oth")
+hn = [0]; orig_note = m._ann_note_next; m._ann_note_next = lambda n: (hn.__setitem__(0, hn[0] + 1), orig_note(n))
+get("/announcements?since=3&limit=1"); m._ann_note_next = orig_note
+check("1298 L-14 a non-canonical answer does not add its next to the issued set", hn[0] == 0 and not m._ann_cacheable(4, 1) and not m._ann_cacheable(4, 2000))
+unhold(m.ANN_CANON_SLOTS); m.ANN_WAIT = 3.0
 # single-flight: 6 identical cacheable requests at once -> one build
 clear_cache(); enters = [0]; orig_enter = m._ann_gate.enter
 def counting(who, wait): enters[0] += 1; time.sleep(0.2); return orig_enter(who, wait)
@@ -186,9 +198,13 @@ check("1296 M-4 single-flight: 6 identical requests -> one build, six identical 
 class FakeH:
     _client = m.H._client
     def __init__(self, peer, hdr): self.client_address = (peer, 1); self.headers = hdr
-check("1296 M-4 client key: loopback + X-St-Client -> header; bad header -> 'proxy'; direct IPv6 -> /64; direct IPv4 header ignored",
-      FakeH("127.0.0.1", {"X-St-Client": "2001:db8:1:2"})._client() == "2001:db8:1:2" and FakeH("127.0.0.1", {"X-St-Client": "a b"})._client() == "proxy"
-      and FakeH("::1", {})._client() == "proxy" and FakeH("2001:db8:1:2:3:4:5:6", {})._client() == "2001:db8:1:2" and FakeH("8.8.8.8", {"X-St-Client": "1.1.1.1"})._client() == "8.8.8.8")
+check("1298 M-4/L-1 client key: loopback + X-St-Client -> IPv6 /48 or IPv4; missing/bad header -> None (no per-client share); direct IPv6 -> /48; direct IPv4 header ignored",
+      FakeH("127.0.0.1", {"X-St-Client": "2001:db8:1:2"})._client() == "2001:db8:1" and FakeH("127.0.0.1", {"X-St-Client": "2001:db8:1:ff"})._client() == "2001:db8:1" and FakeH("127.0.0.1", {"X-St-Client": "10.0.0.7"})._client() == "10.0.0.7"
+      and FakeH("127.0.0.1", {"X-St-Client": "a b"})._client() is None and FakeH("::1", {})._client() is None and FakeH("2001:db8:1:2:3:4:5:6", {})._client() == "2001:db8:1" and FakeH("8.8.8.8", {"X-St-Client": "1.1.1.1"})._client() == "8.8.8.8")
+gN = m.FairGate(1, 3, 1)
+check("1298 L-1 without a client key the gate is FIFO only: several unnamed requests queue (no shared cap of 2 for the site)", gN.enter(None, 0) is None and gN.enter(None, 0) == "wait" and not gN.per)
+gN.leave(None)
+check("1298 M-4 page boundaries below the tail start are not canonical (the client reads them as static pages)", m._ann_cacheable(2048, 2000, 2048) and not m._ann_cacheable(1024, 2000, 2048) and not m._ann_cacheable(0, 2000, 2048) and m._ann_cacheable(0, 2000, 0))
 check("1296 I-4 STEALTH_ANN_MAX_BODY is clamped to >= 64 KB", subprocess.run([sys.executable, "-B", "-c", "import stealth_indexer as s; assert s.ANN_MAX_BODY == 65536"], cwd=HERE, env=dict(os.environ, STEALTH_ANN_MAX_BODY="0"), capture_output=True).returncode == 0)
 st, _, _ = get("/head")
 check("M-3 other routes are not limited by the /announcements permits", st == 200)

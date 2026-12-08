@@ -16,6 +16,8 @@ API (127.0.0.1:3873, за nginx как /stealth-api/):
                                               аудит 1296 M-4: не больше STEALTH_ANN_MAX_INFLIGHT некэшированных сборок сразу; остальные ждут в честной
                                               очереди FIFO до STEALTH_ANN_WAIT с (очередь <= STEALTH_ANN_QUEUE, на клиента <= STEALTH_ANN_PER_CLIENT), потом 503 + Retry-After;
                                               страницы-продолжения (since = выданный нами next) кэшируются, одна сборка на ключ (single-flight); хвост несёт "chain"
+                                              аудит 1298 M-4: канонические запросы (limit 1000/2000, since = начало хвоста или выданный next) -- ANN_MAX_INFLIGHT-1 слотов;
+                                              все прочие -- 1 слот, очередь 4, по одному на клиента; клиент = IPv4 или IPv6 /48 (X-St-Client от nginx; без него -- без доли на клиента)
   Статические страницы истории (nginx, не Python): STEALTH_PAGES_DIR/manifest.json + p<k>.json(.gz), по PAGE_SIZE=1024 строк на страницу
   (id в [k*1024+1, (k+1)*1024]), строка = [id,block,tx,stealth,eph,meta,payer,verified] (verified: 1 = объявил наш StealthPay и квитанция разобрана, а у токеновой строки в ней найден Transfer на объявленную сумму; у строки payETH сумму гарантирует контракт, логи её не показывают; старые страницы без 8-го поля клиент считает «не подтверждено», пока --backfill-paid не перепишет их и не поднимет версию). Страница пишется только когда полная И все её строки
   не новее "финального" блока (реорг-страж их уже не тронет); /announcements?since=tail_since_id отдаёт только хвост.
@@ -97,7 +99,7 @@ ANN_MAX_BODY = max(64 << 10, int(os.environ.get("STEALTH_ANN_MAX_BODY", str(1536
 ANN_MAX_INFLIGHT = int(os.environ.get("STEALTH_ANN_MAX_INFLIGHT", "4"))         # аудит 1295 M-3: одновременных НЕкэшированных сборок /announcements (64 потока x ~20 МБ было больше MemoryMax=512M)
 ANN_WAIT = min(10.0, max(0.0, float(os.environ.get("STEALTH_ANN_WAIT", "3"))))    # аудит 1296 M-4: сколько секунд запрос ждёт сборку в очереди, прежде чем 503 (было: сразу 503)
 ANN_QUEUE = max(1, int(os.environ.get("STEALTH_ANN_QUEUE", "32")))               # аудит 1296 M-4: ждущих в очереди не больше (каждый держит поток из MAX_THREADS)
-ANN_PER_CLIENT = max(1, int(os.environ.get("STEALTH_ANN_PER_CLIENT", "2")))      # аудит 1296 M-4: ждущих+строящих на одного клиента (ключ nginx $st_ipkey: IPv4 или IPv6 /64)
+ANN_PER_CLIENT = max(1, int(os.environ.get("STEALTH_ANN_PER_CLIENT", "2")))      # аудит 1296 M-4: ждущих+строящих на одного клиента (ключ: IPv4 или IPv6 /48, аудит 1298 M-4)
 _env_rpc = [u.strip() for u in os.environ.get("STEALTH_RPC", "").split(",") if u.strip()]
 RPCS = _env_rpc or [u for u in [os.environ.get(k) for k in CC["rpc_env"]] + CC["rpcs"] if u]
 RPCS = list(dict.fromkeys(RPCS))                                # одинаковые URL -- не два независимых узла
@@ -191,16 +193,20 @@ class FairGate:
     def __init__(self, slots, queue_max, per_client):
         self.cv = threading.Condition(); self.free = max(1, slots); self.q = []; self.qmax = queue_max; self.per_max = per_client; self.per = {}
     def _dec(self, who):
+        if who is None: return
         n = self.per.get(who, 0) - 1
         if n > 0: self.per[who] = n
         else: self.per.pop(who, None)
+    def _inc(self, who):
+        if who is not None: self.per[who] = self.per.get(who, 0) + 1
     def enter(self, who, wait):
+        """who=None (аудит 1298 L-1: клиент неизвестен, nginx не передал X-St-Client) -- без доли на клиента, только FIFO и общие пределы."""
         with self.cv:
-            if self.per.get(who, 0) >= self.per_max: return "client"
+            if who is not None and self.per.get(who, 0) >= self.per_max: return "client"
             if not self.q and self.free > 0:
-                self.free -= 1; self.per[who] = self.per.get(who, 0) + 1; return None
+                self.free -= 1; self._inc(who); return None
             if len(self.q) >= self.qmax: return "queue"
-            me = object(); self.q.append(me); self.per[who] = self.per.get(who, 0) + 1
+            me = object(); self.q.append(me); self._inc(who)
             end = time.monotonic() + wait
             while True:
                 if self.q[0] is me and self.free > 0:
@@ -214,7 +220,13 @@ class FairGate:
             self.free += 1; self._dec(who); self.cv.notify_all()
 
 
-_ann_gate = FairGate(ANN_MAX_INFLIGHT, ANN_QUEUE, ANN_PER_CLIENT)
+# аудит 1298 M-4: два класса. Канонические запросы (limit 1000/2000; since = начало хвоста после статических страниц или выданный нами next) кэшируются и строятся
+# один раз на ключ (single-flight), таких ключей единицы: им ANN_MAX_INFLIGHT-1 слотов и очередь ANN_QUEUE. Все прочие (произвольные since/limit) -- один слот, короткая
+# очередь ANN_OTHER_QUEUE и по одному на клиента: сколько бы адресов ни было у одного хоста, они не занимают слоты честных сканеров.
+ANN_CANON_SLOTS = max(1, ANN_MAX_INFLIGHT - 1)
+ANN_OTHER_QUEUE = 4
+_ann_gate = FairGate(ANN_CANON_SLOTS, ANN_QUEUE, ANN_PER_CLIENT)
+_ann_other = FairGate(1, ANN_OTHER_QUEUE, 1)
 _small = {}                     # кэш /receipt и /usdc-domain: key -> (ts, obj)
 ANN_TTL = float(os.environ.get("STEALTH_ANN_TTL", "1.5"))
 _count = {"t": 0, "n": 0}       # COUNT(*) на большой таблице дорог: кэш 5 с
@@ -931,14 +943,16 @@ def _ann_note_next(n):
         while len(_ann_next) > ANN_NEXT_MAX: _ann_next.pop(next(iter(_ann_next)))
 
 
-def _ann_cacheable(since, limit):
+def _ann_cacheable(since, limit, tail0=0):
+    """аудит 1298 M-4: граница страницы -- только начиная с начала хвоста tail0 (= full_pages * PAGE_SIZE манифеста; 0 без страниц): полные страницы клиент берёт статикой."""
     if limit not in (1000, 2000): return False
-    if since % PAGE_SIZE == 0: return True
+    if since % PAGE_SIZE == 0 and since >= tail0: return True
     with _ann_lock: return since in _ann_next
 
 
 _LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 _CLIENT_KEY = re.compile(r"^[0-9A-Fa-f.:]{1,64}$")
+_no_client_logged = [False]
 
 
 class H(BaseHTTPRequestHandler):
@@ -961,13 +975,17 @@ class H(BaseHTTPRequestHandler):
         self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Cache-Control", "no-store"); self.send_header("Retry-After", str(retry))
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def _client(self):
-        """аудит 1296 M-4: ключ клиента для очереди /announcements. За nginx (пир -- loopback) -- заголовок X-St-Client = $st_ipkey (IPv4 или IPv6 /64);
-        без заголовка все запросы через nginx -- один ключ "proxy" (лимит на клиента тогда не делит, но очередь и ожидание работают)."""
+        """аудит 1296 M-4: ключ клиента для очереди /announcements. За nginx (пир -- loopback) -- заголовок X-St-Client = $st_ipkey.
+        аудит 1298 M-4: IPv6 -- по /48 (первые три группы; один маршрутизируемый префикс = один клиент), IPv4 -- адрес целиком.
+        аудит 1298 L-1: без (годного) заголовка -- None: доли на клиента нет (только FIFO и общие пределы), одна строка в журнал; раньше общий ключ "proxy" с долей 2 на весь сайт."""
         peer = self.client_address[0] if self.client_address else ""
         if peer in _LOOPBACK:
             h = (self.headers.get("X-St-Client") or "").strip()
-            return h if _CLIENT_KEY.match(h) else "proxy"
-        return ":".join(peer.split(":")[:4]) if ":" in peer else peer
+            if not _CLIENT_KEY.match(h):
+                if not _no_client_logged[0]: _no_client_logged[0] = True; print("WARN /announcements without X-St-Client from the proxy: per-client share off (check the nginx location)", flush=True)
+                return None
+            peer = h
+        return ":".join(peer.split(":")[:3]) if ":" in peer else peer
     def _ann_cached(self, key):
         with _ann_lock: hit = _ann_cache.get(key)
         return hit[1] if hit and time.time() - hit[0] < ANN_TTL else None
@@ -992,7 +1010,9 @@ class H(BaseHTTPRequestHandler):
                 if not (_UINT.match(sq) and _UINT.match(lq)): return self._json(400, {"error": "bad parameter"})
                 since = int(sq); limit = max(1, min(2000, int(lq)))
                 key = (since, limit)
-                canon = _ann_cacheable(since, limit)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; since: граница страницы или выданный нами next (1296 M-4); прочие смещения не кэшируем
+                pg = c.execute("SELECT v FROM meta WHERE k='pages'").fetchone()
+                tail0 = int(json.loads(pg[0])["full"]) * PAGE_SIZE if pg else 0
+                canon = _ann_cacheable(since, limit, tail0)      # 1000 -- умолчание, 2000 -- то, что шлёт клиент; since: граница страницы или выданный нами next (1296 M-4); прочие смещения не кэшируем
                 lead = None
                 if canon:
                     hit = self._ann_cached(key)
@@ -1004,8 +1024,8 @@ class H(BaseHTTPRequestHandler):
                         ev.wait(ANN_WAIT + 2)
                         hit = self._ann_cached(key)
                         if hit is not None: return self._raw(200, hit)
-                who = self._client()
-                why = _ann_gate.enter(who, ANN_WAIT)                  # аудит 1296 M-4: честная очередь вместо немедленного 503
+                who = self._client(); gate = _ann_gate if canon else _ann_other      # аудит 1298 M-4: прочие запросы -- в свой класс
+                why = gate.enter(who, ANN_WAIT)                  # аудит 1296 M-4: честная очередь вместо немедленного 503
                 if why is not None:
                     if lead is not None:
                         with _ann_lock: _ann_flight.pop(key, None)
@@ -1023,13 +1043,13 @@ class H(BaseHTTPRequestHandler):
                         parts.append(j); size += len(j) + 1; last = r[0]
                     cur.close()
                     tail = {"next": last, "final_block": fb if fb >= 0 else None, "epoch": int(ep[0]) if ep else 0, "chain": CHAIN}      # аудит 1296 L-6: клиент сверяет цепь
-                    if parts: _ann_note_next(last)
+                    if parts and canon: _ann_note_next(last)                    # аудит 1298 L-14: next запоминаем только из канонической сборки
                     if cut: tail["more"] = True                                  # страница обрезана по байтам: продолжать с since=next (клиент и так листает до пустого ответа)
                     body = b'{"rows":[' + b",".join(parts) + b"]," + json.dumps(tail, separators=(",", ":")).encode()[1:]
                     del parts
                     if canon and since <= c.execute("SELECT COALESCE(MAX(id),0) FROM ann").fetchone()[0]: _ann_put(key, now, body)       # только since в пределах таблицы: пустые ответы за хвостом не копятся (аудит 1163 I-1)
                 finally:
-                    _ann_gate.leave(who)
+                    gate.leave(who)
                     if lead is not None:
                         with _ann_lock: _ann_flight.pop(key, None)
                         lead.set()
