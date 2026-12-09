@@ -3,7 +3,10 @@
    Meta-address prefix is st:<key>: (v1) or st2:<key>: (v2, with the post-quantum ML-KEM key, web/stealth-pq.js).
    pq: true only once `stealthPay` points at a StealthPay v4 (accepts the PQ_SCHEME_ID blob). While false, a v2 link is paid
    with the classic scheme 1 (its spend/view keys are the same), with a note to the payer; v2 links are still shown.
-   Turning a chain on = set its stealthPay to the v4 address AND pq: true here, and STEALTHPAY=<v4>,<old> in its server env. */
+   Turning a chain on = set its stealthPay to the v4 address AND pq: true here, and STEALTHPAY=<v4>,<old> in its server env.
+   stealthPayV5: EMPTY until StealthPay v5 (src/StealthPayV5.sol, docs/stealthpay-v5.md) is deployed. When set, it is the pay contract of this page
+   (payContractOf) and stealthPay stays the previous one; set it together with server/chains.json "stealthpay_v5" (relayer + indexer), never alone:
+   the payment nonce binds the contract address, so the page and the relayer must name the same one. */
 export const DEFAULT_CHAIN = "rh";
 export const CHAINS = {
   base: {
@@ -13,6 +16,7 @@ export const CHAINS = {
     explorer: "https://basescan.org", explorerName: "Basescan",
     stealthPay: "0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf",   // v4 (quantum-private scheme 0x4C5051 = 5001297), Base block 67193026, Sourcify exact match. v3 0xC07f54984AbDa1EF76DaB6F602270B76a04E916d (block 53408013) and v2 0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76: their payments are still scanned and withdrawn (neither depends on this address)
     pq: true,                                            // StealthPay v4: v2 links are paid quantum-private
+    stealthPayV5: "",                                    // StealthPay v5: empty until deployed (see the header)
     rpc: "https://mainnet.base.org",
     block_ms: 2000,                                      // block time in ms (the measured value of server/chains.json): zec-hop.js treats an RPC tip more than 60 s of blocks behind the indexer head as lagging (audit 1182 L-3)
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"],   // read fail-over order (zec-hop.js rpcCall); rpc stays the primary for everything else
@@ -27,6 +31,7 @@ export const CHAINS = {
     explorer: "https://robinhoodchain.blockscout.com", explorerName: "Blockscout",
     stealthPay: "0x6f488f9036519b9eb0f3db98b76c2c1b02b08ac7",   // v3, deployed 2026-10-29, Sourcify exact match
     pq: false,                                           // set true together with stealthPay = the v4 address (v3 refuses the PQ blob)
+    stealthPayV5: "",                                    // StealthPay v5: empty until deployed (v5 accepts the PQ blob too)
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     block_ms: 104,                                       // measured (server/chains.json), see base
     rpcs: ["https://rpc.mainnet.chain.robinhood.com"],
@@ -77,6 +82,12 @@ export function pqSchemeNote(version, chain) {
   if (version === 2) return "Classic scheme: quantum-private payments are not enabled on " + name + " yet.";
   if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
   return "Classic scheme.";
+}
+/** The contract this page pays through: StealthPay v5 when chain.stealthPayV5 is set (a valid address), else chain.stealthPay. -> { address, v5 } */
+export function payContractOf(chain) {
+  const v5 = String((chain && chain.stealthPayV5) || "").trim();
+  if (v5 && !/^0x[0-9a-fA-F]{40}$/.test(v5)) throw new Error("bad stealthPayV5 address in chains.js");
+  return v5 ? { address: v5, v5: true } : { address: (chain && chain.stealthPay) || null, v5: false };
 }
 /** audit 1298 I-7: own keys only ("constructor" or "__proto__" is not a chain). */
 const chainByKey = k => typeof k === "string" && Object.prototype.hasOwnProperty.call(CHAINS, k) ? CHAINS[k] : null;

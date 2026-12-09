@@ -51,12 +51,25 @@ const payAbi = parseAbi([
   "function payWithAuthorization(address token, uint256 amount, address stealthAddress, bytes ephemeralPubKey, bytes1 viewTag, uint256 fee, address feeRecipient, Authorization auth)",
   "function paymentNonce(address token, address stealthAddress, bytes ephemeralPubKey, bytes1 viewTag, uint256 fee, address feeRecipient) view returns (bytes32)",
   "function used(address) view returns (bool)",
+  "function usedBy(address stealthAddress, address payer) view returns (bool)",
+  "function VERSION() view returns (uint256)",
 ]);
 // STEALTHPAY=<v4>,<v3> (общий env с индексатором): платежи идут только через первый (текущий) контракт; прежние нужны только для замены зависшей tx, подписанной до переключения
-const SP_LIST = (E.STEALTHPAY || "").split(",").map(a => a.trim()).filter(Boolean);
-if (SP_LIST.length > 1 && !SP_LIST.every(a => /^0x[0-9a-fA-F]{40}$/.test(a))) { console.error("STEALTHPAY: a comma list must hold only 0x addresses"); process.exit(1); }
+// StealthPay v5 (docs/stealthpay-v5.md): only when configured -- env STEALTHPAY_V5 or chains.json "stealthpay_v5" (empty until deployed). Then it is the
+// pay contract (put first); the STEALTHPAY list stays as the previous contracts (replacements of sends signed before the switch). v5 has no used(address):
+// the freshness read is usedBy(stealth, payer), and only the payer itself can have latched that pair.
+const SP_V5_RAW = String(E.STEALTHPAY_V5 ?? CC.stealthpay_v5 ?? "").trim();
+if (SP_V5_RAW && !/^0x[0-9a-fA-F]{40}$/.test(SP_V5_RAW)) { console.error("STEALTHPAY_V5 / chains.json stealthpay_v5: not a 0x address"); process.exit(1); }
+const SP_V5 = SP_V5_RAW ? getAddress(SP_V5_RAW) : null;
+const SP_LIST0 = (E.STEALTHPAY || "").split(",").map(a => a.trim()).filter(Boolean);
+if (SP_LIST0.length > 1 && !SP_LIST0.every(a => /^0x[0-9a-fA-F]{40}$/.test(a))) { console.error("STEALTHPAY: a comma list must hold only 0x addresses"); process.exit(1); }
+const SP_LIST = SP_V5 ? [SP_V5, ...SP_LIST0.filter(a => /^0x[0-9a-fA-F]{40}$/.test(a) && getAddress(a) !== SP_V5)] : SP_LIST0;
 const STEALTHPAY = /^0x[0-9a-fA-F]{40}$/.test(SP_LIST[0] || "") ? getAddress(SP_LIST[0]) : null;   // StealthPay этой цепи; нет -> /relay/pay выключен
 const SP_ALL = STEALTHPAY ? SP_LIST.map(a => getAddress(a)) : [];
+export const PAY_IS_V5 = !!SP_V5 && STEALTHPAY === SP_V5;
+/** The freshness read for the pay contract: v5 usedBy(stealth, payer), v3/v4 used(stealth). */
+export const freshRead = (stealth, from) => PAY_IS_V5 ? { address: STEALTHPAY, abi: payAbi, functionName: "usedBy", args: [stealth, from] } : { address: STEALTHPAY, abi: payAbi, functionName: "used", args: [stealth] };
+let v5Proven = false;      // v5: VERSION() == 5 is read once before the first payment, so a wrong address in the config pauses payments instead of reading usedBy on a v4
 const PAY_FEE_MIN = BigInt(E.STEALTH_RELAY_PAY_FEE_MIN || "0");                                  // минимальная комиссия за газ в платеже
 const PAY_FEE_BPS = Number(E.STEALTH_RELAY_PAY_FEE_BPS || 0);                                      // 0 = off (the fixed fee only); else fee >= this share of the payment, in basis points (rounded up), never below the minimum
 if (!Number.isInteger(PAY_FEE_BPS) || PAY_FEE_BPS < 0 || PAY_FEE_BPS > 100) { console.error("STEALTH_RELAY_PAY_FEE_BPS must be an integer 0..100"); process.exit(1); }
@@ -908,6 +921,8 @@ export const localPaymentNonce = (token, stealth, eph, tag, fee, feeTo) => kecca
   [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "bytes32" }, { type: "bytes1" }, { type: "uint256" }, { type: "address" }],
   [keccak256(toHex("StealthPay.payWithAuthorization")), BigInt(CC.id), STEALTHPAY, token, stealth, keccak256(eph), tag, fee, feeTo]));
 export const STEALTH_USED_MSG = "stealth address already used: it was paid or blocked by someone else; sign again for a new one-time address";   // the web client matches the start of this text
+// v5: usedBy(stealth, from) is set only by an earlier payment of this same wallet to this address (nobody else can set it). Same start, so the web client's match is unchanged.
+export const STEALTH_USED_V5_MSG = "stealth address already used: this wallet already paid it; sign again for a new one-time address";
 export async function relayPay(b, ip, ctx = {}) {
   if (!STEALTHPAY) throw new Error("payments are not enabled on this chain");
   if (!b || !b.auth || !isAddress(b.token || "") || !isAddress(b.stealth || "") || !isAddress(b.auth.from || "") || !isAddress(b.feeRecipient || "")) throw new Error("bad request");
@@ -960,16 +975,18 @@ export async function relayPay(b, ip, ctx = {}) {
   try {
     // независимые чтения -- одним залпом (раньше ~6 последовательных RPC на заявку); проверки применяются в прежнем порядке
     // audit 1102 M-1: ONE cheap read first -- a self-signed junk request from an empty wallet costs one RPC instead of five
+    if (PAY_IS_V5 && !v5Proven) { let v = null; try { v = await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; }      // a revert (no VERSION()) = not v5
+      if (v !== 5n) throw new Refusal("payments are paused: the configured StealthPay v5 address is not a v5 contract", { honest: true, net: true }); v5Proven = true; }
     const bal = await pub.readContract({ address: TOKEN, abi, functionName: "balanceOf", args: [from] });
     if (bal < amount) throw new Refusal("the wallet holds less than the amount", { honest: true });
     const [onchain, code, bw, spent] = await Promise.all([
       pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "paymentNonce", args: [token, stealth, eph, tag, fee, feeTo] }),
       pub.getCode({ address: stealth }),
       pub.getBalance({ address: account.address }),
-      pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "used", args: [stealth] })]);
+      pub.readContract(freshRead(stealth, from))]);
     // audit 1161 M-1: anyone can mark an address used for 1 wei (payETH/payToken) and the contract would then refuse this signed payment (NotFresh) -- say so before any gas is spent;
     // the signature is bound to this address, so the payer must sign again for a new one. Not the signer's fault: charged to the network, like other honest refusals.
-    if (spent) throw unsure.has(uk) ? STILL() : new Refusal(STEALTH_USED_MSG, { honest: true, net: true });   // audit 1298 M-2: our own earlier send may be what used it: never "sign again"
+    if (spent) throw unsure.has(uk) ? STILL() : new Refusal(PAY_IS_V5 ? STEALTH_USED_V5_MSG : STEALTH_USED_MSG, { honest: true, net: true });   // audit 1298 M-2: our own earlier send may be what used it: never "sign again"
     if (onchain.toLowerCase() !== nonce.toLowerCase()) throw new Refusal("payment nonce mismatch");
     if (code) throw new Refusal("destination is a contract");
     if (bw < MIN_BALANCE_WEI) { alertOnce("relayer balance low:", formatEther(bw), "ETH < threshold", formatEther(MIN_BALANCE_WEI)); throw new Refusal("relayer is out of gas funds, try again later", { honest: true, net: true }); }
@@ -1008,7 +1025,7 @@ export async function statusOf(h) {
   statusCache.set(ck, { t: Date.now(), v }); capMap(statusCache, 2000);
   return v;
 }
-export const stats = () => { roll(); return { chain: CHAIN, relayer: account.address, gas_spent_today_eth: formatEther(st.gas), gas_budget_eth: formatEther(GAS_BUDGET_WEI_PER_DAY), fee_min: FEE_MIN.toString(), pay_enabled: !!STEALTHPAY, stealthpay: STEALTHPAY, pay_fee: PAY_FEE.toString(), pay_fee_min: PAY_FEE_MIN.toString(), pay_fee_bps: PAY_FEE_BPS, sends: tmStats.n, avg_lock_wait_ms: tmStats.n ? Math.round(tmStats.wait / tmStats.n) : 0, max_lock_wait_ms: tmStats.maxWait, avg_send_ms: tmStats.n ? Math.round(tmStats.send / tmStats.n) : 0 }; };
+export const stats = () => { roll(); return { chain: CHAIN, relayer: account.address, gas_spent_today_eth: formatEther(st.gas), gas_budget_eth: formatEther(GAS_BUDGET_WEI_PER_DAY), fee_min: FEE_MIN.toString(), pay_enabled: !!STEALTHPAY, stealthpay: STEALTHPAY, stealthpay_version: PAY_IS_V5 ? 5 : null, pay_fee: PAY_FEE.toString(), pay_fee_min: PAY_FEE_MIN.toString(), pay_fee_bps: PAY_FEE_BPS, sends: tmStats.n, avg_lock_wait_ms: tmStats.n ? Math.round(tmStats.wait / tmStats.n) : 0, max_lock_wait_ms: tmStats.maxWait, avg_send_ms: tmStats.n ? Math.round(tmStats.send / tmStats.n) : 0 }; };
 
 const refusedLines = makeLineLimiter(Number(E.STEALTH_RELAY_REFUSED_LOG_PER_MIN || 20)); let active = 0;
 const allowLines = makeLineLimiter(Number(E.STEALTH_RELAY_ALLOW_LOG_PER_MIN || 600));      // audit 1160 I-1: generous (an allow-listed test client is busy) but bounded

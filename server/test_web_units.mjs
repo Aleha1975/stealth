@@ -1033,4 +1033,28 @@ print(json.dumps({"eth": m._real_payer(eth_rc, st), "none": m._real_payer({"from
   await good.f(); await good.f();
   const e1 = await bad.f().then(() => null, e => e.message), e2 = await err.f().then(() => null, e => e.message);
   t("1296 I-7: the pq flag is checked against PQ_SCHEME_ID() once per session; a mismatch or a failed read refuses before signing", good.n() === 1 && /does not confirm it\. Nothing was signed/.test(e1) && /could not be read/.test(e2) && app.indexOf("if (pq) await requirePqContract();") > 0 && app.indexOf("if (pq) await requirePqContract();") < app.indexOf("for (let tries = 0; ; tries++)")); }
+// ---- StealthPay v5 wiring (docs/stealthpay-v5.md): config-only, usedBy(stealth, payer), several announcements per address
+{ const PA = await import("../web/pay-auth.js"), CHm = await import("../web/chains.js");
+  const selOf = sig => hex(keccak(new TextEncoder().encode(sig)).slice(0, 4));
+  t("v5: usedBy selector = keccak(usedBy(address,address))[0:4], used selector unchanged", PA.USED_BY_SELECTOR === selOf("usedBy(address,address)") && PA.USED_SELECTOR === selOf("used(address)"));
+  const S = "0x" + "Ab".repeat(20), P = "0x" + "cD".repeat(20);
+  t("v5: usedByCall encodes (stealth, payer) as two words; freshCall picks by version", PA.usedByCall(S, P) === PA.USED_BY_SELECTOR + "ab".repeat(20).padStart(64, "0") + "cd".repeat(20).padStart(64, "0") && PA.freshCall(true, S, P) === PA.usedByCall(S, P) && PA.freshCall(false, S, P) === PA.usedCall(S) && throws(() => PA.usedByCall(S, "0x12")));
+  t("v5: chains.js stealthPayV5 is EMPTY on every chain until deployed; payContractOf falls back to stealthPay", Object.values(CHAINS).every(c => c.stealthPayV5 === "" && CHm.payContractOf(c).address === c.stealthPay && CHm.payContractOf(c).v5 === false));
+  t("v5: payContractOf uses stealthPayV5 when set, refuses a malformed one", CHm.payContractOf({ ...CHAINS.base, stealthPayV5: S }).address === S && CHm.payContractOf({ ...CHAINS.base, stealthPayV5: S }).v5 === true && throws(() => CHm.payContractOf({ ...CHAINS.base, stealthPayV5: "0x12" })));
+  const sj = JSON.parse(fs.readFileSync(new URL("./chains.json", import.meta.url), "utf8"));
+  t("v5: server/chains.json stealthpay_v5 is EMPTY on every chain until deployed", Object.values(sj).every(c => c.stealthpay_v5 === ""));
+  const app = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8"), rel = fs.readFileSync(new URL("./relayer.mjs", import.meta.url), "utf8"), idx = fs.readFileSync(new URL("./stealth_indexer.py", import.meta.url), "utf8");
+  t("v5: app.js pays through payContractOf, reads freshness with freshCall(SP_V5, stealth, acct) and checks VERSION() before signing", /STEALTHPAY = PC\.address, SP_V5 = PC\.v5/.test(app) && /data: freshCall\(SP_V5, stealth, acct\)/.test(app) && !/usedCall\(/.test(app) && /if \(SP_V5\) await requireV5Contract\(\);/.test(app));
+  t("v5: relayer reads usedBy(stealth, from) only when the pay contract is the configured v5, else used(stealth); VERSION() checked before the first payment", /functionName: "usedBy", args: \[stealth, from\]/.test(rel) && /pub\.readContract\(freshRead\(stealth, from\)\)/.test(rel) && /PAY_IS_V5 && !v5Proven/.test(rel) && rel.indexOf("PAY_IS_V5 && !v5Proven") > rel.indexOf("export async function relayPay"));
+  t("v5: indexer puts STEALTHPAY_V5 / chains.json stealthpay_v5 first in its pay-contract list", /STEALTHPAYS = \[_V5\] \+ \[a for a in STEALTHPAYS if a and a != _V5\]/.test(idx));
+  // several announcements per address: one kept row, the rest in `also`, every payer in `payers`
+  const A1 = "0x" + "Ab".repeat(20), R = (tx, v, payer, amount, memo) => ({ stealth: A1, tx, block: 10, v, payer, token: "ETH", amount, memo, eph: "0x02" });
+  { const rows = [], by = new Map(); CR.foldRow(rows, by, R("0xdust", true, "0x" + "11".repeat(20), 1n, "copied")); CR.foldRow(rows, by, R("0xreal", true, "0x" + "22".repeat(20), 10n ** 18n, "copied"));
+    t("v5 fold: dust first then the real payment -> one row, the real one in `also`, both payers", rows.length === 1 && rows[0].tx === "0xdust" && rows[0].also.length === 1 && rows[0].also[0].tx === "0xreal" && rows[0].also[0].amount === 10n ** 18n && rows[0].payers.length === 2);
+    CR.foldRow(rows, by, R("0xreal", true, "0x" + "22".repeat(20), 10n ** 18n, "copied"));
+    t("v5 fold: the same announcement seen twice (history page + tail) is listed once", rows[0].also.length === 1 && rows[0].payers.length === 2); }
+  { const rows = [], by = new Map(); CR.foldRow(rows, by, R("0xu", false, null, 5n)); CR.foldRow(rows, by, R("0xv", true, "0x" + "33".repeat(20), 7n));
+    t("v5 fold: a verified row still replaces an unverified one, which moves to `also`", rows[0].tx === "0xv" && rows[0].also.length === 1 && rows[0].also[0].tx === "0xu" && rows[0].payers.length === 1); }
+  t("v5: a withdraw to ANY payer of the address is refused (payers list), and the page lists the other payments", /\[w\.payer, \.\.\.\(w\.payers \|\| \[\]\)\]\.some/.test(app) && /This one-time address got " \+ \(f\.also\.length \+ 1\) \+ " payments/.test(app));
+}
 console.log(fail ? "FAILED " + fail : "all passed"); process.exit(fail ? 1 : 0);

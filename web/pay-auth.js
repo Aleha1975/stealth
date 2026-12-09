@@ -64,6 +64,12 @@ export const feeWithinCap = (fee, raw, maxAbs = 1_000_000n, pctCapBps = 0) => fe
 export const USED_SELECTOR = "0xc497da8d", NOT_FRESH_SELECTOR = "0x59246e68";
 /** eth_call data for used(stealth). */
 export const usedCall = stealth => USED_SELECTOR + String(stealth).replace(/^0x/, "").toLowerCase().padStart(64, "0");
+/** StealthPay v5 (docs/stealthpay-v5.md): usedBy(address stealth, address payer). Only `payer` itself can set it, so a third party's dust payment no longer blocks. */
+export const USED_BY_SELECTOR = "0xc649bedd";
+const addrWord = a => { if (!/^0x[0-9a-fA-F]{40}$/.test(String(a))) throw new Error("bad address"); return a.toLowerCase().slice(2).padStart(64, "0"); };
+export const usedByCall = (stealth, payer) => USED_BY_SELECTOR + addrWord(stealth) + addrWord(payer);
+/** The freshness eth_call for the pay contract: v5 -> usedBy(stealth, payer), v3/v4 -> used(stealth). */
+export const freshCall = (v5, stealth, payer) => v5 ? usedByCall(stealth, payer) : usedCall(stealth);
 /** true when an eth_call answer for used() says "used". */
 export const isUsedAnswer = r => /^0x0*[1-9a-f][0-9a-f]*$/i.test(String(r || "")) && BigInt(r) !== 0n;
 /** true when a failure (wallet error, relayer answer) means "this one-time address is no longer fresh": the NotFresh selector anywhere in the error data, the word NotFresh, or the relayer's own refusal text. */

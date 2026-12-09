@@ -1,15 +1,15 @@
 import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, checkAnnouncement, decodeMetadata, hex, unhex, keccak, signDigest, randomBytes32 } from "./stealth-crypto.js";
 import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
-import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, usedCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
-import { CHAINS, pickChain, chainOfMeta, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta } from "./chains.js";
+import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, freshCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
+import { CHAINS, pickChain, chainOfMeta, payContractOf, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta } from "./chains.js";
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
 import { foldRow, getBalances, fetchBatch, authorizationUsed, waitFinal, hasTransfer, hasPaid, hasAuthUsed, recentLogs, logSpanSince, timeoutSignal, TRANSFER_TOPIC, PAID_TOPIC, AUTH_USED_TOPIC, ETH_TOKEN, retryDelayMs, retryable, annAnswerProblem, SCAN_RETRY_BUDGET_MS } from "./chain-read.js";
 
 const C = pickChain(), TOK = C.token, SYM = TOK.symbol, NAT = C.native.symbol;
-const USDC = TOK.address, STEALTHPAY = C.stealthPay, CHAIN_HEX = C.chainHex, API = C.api || "/stealth-api";
+const PC = payContractOf(C), USDC = TOK.address, STEALTHPAY = PC.address, SP_V5 = PC.v5, CHAIN_HEX = C.chainHex, API = C.api || "/stealth-api";      // StealthPay v5 only when chains.js sets stealthPayV5
 const TUNIT = 10 ** TOK.decimals, NUNIT = 10 ** C.native.decimals;
 const fmtTok = v => (Number(v) / TUNIT).toFixed(2);
 // native ETH next to the stablecoin, only on a chain that sets chain.eth (Robinhood Chain). An "asset" below is "TOKEN" (the stablecoin; every record saved before ETH existed) or "ETH".
@@ -513,6 +513,10 @@ function render() {
     row.appendChild(top);
     if (f.memo != null) row.appendChild(el("div", "note", "Note: " + f.memo));                 // decrypted in this browser; textContent only
     else if (f.memoError) row.appendChild(el("div", "note", "This payment carries a note that could not be decrypted."));
+    if (f.also && f.also.length) {      // StealthPay v5: more than one announcement to this one-time address (e.g. someone else's small payment next to the real one); the balance below is what the address holds
+      const amt = a => !a.v ? "unverified" : a.token === "ETH" ? fmtEth(a.amount || 0n) + " " + NAT : a.token && a.token.toLowerCase() === USDC.toLowerCase() ? fmtTok(a.amount) + " " + SYM : "payment";
+      row.appendChild(el("div", "note", "This one-time address got " + (f.also.length + 1) + " payments. Also: " + f.also.map(a => amt(a) + (a.memo != null ? " (note: " + a.memo + ")" : "")).join("; ") + ". Someone who saw the address can add a payment of their own; the balance below is what the address holds."));
+    }
     const hp = activeHop(f);
     const small = el("small", null, (f.pq ? "quantum-private · " : "") + "block " + f.block + " · " + (hp ? fmtAs(assetKey(hp.st), BigInt(hp.st.amount)) + " " + symAs(assetKey(hp.st)) + " · in private transfer" : (f.usdc === undefined ? "reading balance…" : f.usdc === null ? "balance not read (scan again)" : ethFirst ? "now holds " + fmtEth(f.eth || 0n) + " " + NAT + (f.usdc ? " + " + fmtTok(f.usdc) + " " + SYM : "") : "now holds " + fmtTok(f.usdc) + " " + SYM) + (!ethFirst && f.eth ? " + " + fmtEth(f.eth) + " " + NAT : "")) + " · ");
     const a = el("a", null, "tx"); a.href = C.explorer + "/tx/" + f.tx; a.target = "_blank"; a.rel = "noopener noreferrer"; small.appendChild(a); row.appendChild(small);
@@ -794,7 +798,7 @@ const domainSeparator = () => keccak(unhex(hex(DOMAIN_TYPEHASH) + hex(keccak(new
 function vetRecipient(to, w) {
   if (!isAddr(to)) throw new Error("enter a destination address");
   if (acct && to.toLowerCase() === acct) throw new Error("Refused: that is the wallet your keys came from. Sending there would tie this payment to your public address.");
-  if (w && w.payer && to.toLowerCase() === w.payer.toLowerCase()) throw new Error("Refused: that is the wallet that paid you. Sending it back links the two.");
+  if (w && [w.payer, ...(w.payers || [])].some(p => p && to.toLowerCase() === p.toLowerCase())) throw new Error("Refused: that is a wallet that paid this address. Sending it back links the two.");      // v5: every payer of the address, not only the kept row's
   if (found.some(f => f.stealth.toLowerCase() === to.toLowerCase()) && !confirm("That is another of your stealth addresses. Pooling payments links them to each other. Continue?")) return false;
   return true;
 }
@@ -927,10 +931,11 @@ async function txOfLogs(filter, match) {
 // ---- pay someone: derive the one-time address, then hand off to payStealth() (the only code that builds/sends pay txs,
 //      so the flow can be swapped without touching the rest)
 /** Sends the payment + announcement from the payer's wallet. token: "TOKEN" (chain stablecoin) or "NATIVE". Returns the tx hash. */
-/** audit 1161 M-1: a one-time address that StealthPay already marks used (someone paid or blocked it first) is refused by the contract. Checked right before the wallet is asked for anything. */
+/** audit 1161 M-1: a one-time address that StealthPay already marks used (someone paid or blocked it first) is refused by the contract. Checked right before the wallet is asked for anything.
+ *  StealthPay v5: the latch is (address, payer), so only this wallet's own earlier payment to the address makes it "used" (a third party's dust no longer does). */
 class NotFreshError extends Error { constructor(m) { super(m); this.notFresh = true; } }
 async function requireFresh(stealth) {
-  let r = null; try { r = await readChain("eth_call", [{ to: STEALTHPAY, data: usedCall(stealth) }, "latest"], true); } catch { return; }      // an unreadable answer is not a refusal: the contract and the relayer still check
+  let r = null; try { r = await readChain("eth_call", [{ to: STEALTHPAY, data: freshCall(SP_V5, stealth, acct) }, "latest"], true); } catch { return; }      // an unreadable answer is not a refusal: the contract and the relayer still check
   if (isUsedAnswer(r)) throw new NotFreshError("This one-time address was already used.");
 }
 async function payStealth({ token, amount, raw: rawIn = null, d, own = false, note = "" }) {
@@ -1032,6 +1037,7 @@ async function doPay(own) {
     if (memo && !pq) throw new Error(m.version === 2 ? "Encrypted notes need quantum-private payments, which are not enabled on " + C.name + " yet. Clear the note to pay." : "This is an older (v1) link: it cannot carry an encrypted note. Clear the note, or ask the receiver for a new link.");
     await ensureChain();
     if (pq) await requirePqContract();      // audit 1296 I-7: the hand-kept pq flag is checked against the contract once per session
+    if (SP_V5) await requireV5Contract();      // StealthPay v5 configured in chains.js: the address must answer VERSION() == 5 (its freshness read is usedBy, not used)
     const token = $("token").value, a = payAmounts(); if (!a) throw new Error("enter an amount");
     const amount = token === "TOKEN" ? Number(a.send) / unit() : fmtEth(a.send);
     if (a.get <= 0n) throw new Error("the amount is below the network fee");
@@ -1063,6 +1069,14 @@ async function requirePqContract() {
   let v = null; try { v = BigInt(await readChain("eth_call", [{ to: STEALTHPAY, data: sel("PQ_SCHEME_ID()") }, "latest"], true)); } catch { v = null; }
   if (v !== BigInt(PQ_SCHEME_ID)) throw new Error("This page expects quantum-private payments on " + C.name + ", but the pay contract does not confirm it" + (v === null ? " (could not be read)" : "") + ". Nothing was signed. Reload the page and try again.");
   pqChecked = true;
+}
+/** chains.js stealthPayV5 must point at a StealthPay v5 (VERSION() == 5). Read once per session; a mismatch or a failed read refuses before signing. */
+let v5Checked = false;
+async function requireV5Contract() {
+  if (v5Checked) return;
+  let v = null; try { v = BigInt(await readChain("eth_call", [{ to: STEALTHPAY, data: sel("VERSION()") }, "latest"], true)); } catch { v = null; }
+  if (v !== 5n) throw new Error("The pay contract configured for " + C.name + " does not confirm it is StealthPay v5" + (v === null ? " (could not be read)" : "") + ". Nothing was signed. Reload the page and try again.");
+  v5Checked = true;
 }
 const doPayOnce = once(doPay);
 // audit 1296 L-8/L-9: the scheme a link will be paid with is shown under the "to" field as soon as the link parses (this line is not overwritten by the send hints)

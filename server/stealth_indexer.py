@@ -39,6 +39,14 @@ ANNOUNCER = "0x55649E01B5Df198D18D95b5cc5051630cfD45564".lower()
 _ADDR = re.compile(r"^0x[0-9a-f]{40}$"); _TXH = re.compile(r"^0x[0-9a-f]{64}$"); _UINT = re.compile(r"^[0-9]{1,18}$")     # строго: только маленькие буквы после lower(), ни пробелов, ни "_"
 # STEALTHPAY=<v4>,<v3> (общий env с релеером): первый -- текущий контракт (через него платит релеер), остальные -- прежние, как STEALTHPAY_LEGACY
 STEALTHPAYS = [a.strip().lower() for a in os.environ.get("STEALTHPAY", "").split(",")]
+# StealthPay v5 (docs/stealthpay-v5.md), только если задан: env STEALTHPAY_V5 или chains.json "stealthpay_v5" (пусто до развёртывания). Тогда он первый (текущий),
+# остальные -- прежние. Формат объявлений и Paid у v5 тот же, что у v4; меняется только то, что на один stealth-адрес может прийти несколько платежей
+# (от разных плательщиков): строки и так по (tx, log_index), /known смотрит любую строку адреса.
+_V5 = (os.environ.get("STEALTHPAY_V5") if os.environ.get("STEALTHPAY_V5") is not None else (CC.get("stealthpay_v5") or "")).strip().lower()
+if _V5:
+    if not _ADDR.match(_V5):
+        raise SystemExit("STEALTHPAY_V5 / chains.json stealthpay_v5: bad address %r" % _V5[:12])
+    STEALTHPAYS = [_V5] + [a for a in STEALTHPAYS if a and a != _V5]
 STEALTHPAY = STEALTHPAYS[0]
 for _a in STEALTHPAYS:
     if not _ADDR.match(_a):         # аудит 1158 F-2: без адреса фильтр caller молча выключался -> /known признавал бы любое объявление с нужной metadata

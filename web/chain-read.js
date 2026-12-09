@@ -12,11 +12,20 @@ export const AUTH_USED_TOPIC = topic("AuthorizationUsed(address,bytes32)");   //
 /** One row per stealth address (a verified one wins), but b0 = the EARLIEST block over every announcement of that address seen in the scan, verified or not, never the kept row's block alone:
  *  the hop counter scan starts there, so an undercount is impossible. Block 0 / unreadable = unknown (b0 null -> the scan falls back to the chain's pay-contract start); unknown is ABSORBING (audit 1180 M-1):
  *  once any row of the address has an unknown block b0 stays null, a later known block never replaces it. */
+/** StealthPay v5 (docs/stealthpay-v5.md): one address can now hold several announcements through our contract (each from another payer, e.g. a
+ *  third party's dust next to the real payment). The kept row is still one per address (balances and withdraws are per address); every other
+ *  announcement of it is listed in `also` (tx, block, token, amount, memo, v, pq) and every payer seen is in `payers`, so the page can show all of
+ *  them and refuse a withdraw to ANY of the payers, not only the one of the kept row. Same tx seen twice (a history page and the tail) counts once. */
+const alsoOf = r => ({ tx: r.tx, block: r.block, token: r.token, amount: r.amount, memo: r.memo ?? null, memoError: !!r.memoError, v: !!r.v, pq: !!r.pq, payer: r.payer || null });
 export const foldRow = (rows, byStealth, rec) => {
   const sk = rec.stealth.toLowerCase(), at = byStealth.get(sk), b = Number(rec.block), blk = Number.isInteger(b) && b > 0 ? b : null;
-  if (at === undefined) { rec.b0 = blk; byStealth.set(sk, rows.length); rows.push(rec); return; }
+  if (at === undefined) { rec.b0 = blk; rec.also = []; rec.payers = rec.payer ? [rec.payer] : []; byStealth.set(sk, rows.length); rows.push(rec); return; }
   const p = rows[at], b0 = p.b0 == null || blk == null ? null : Math.min(p.b0, blk);
-  if (rec.v && !p.v) rows[at] = rec; rows[at].b0 = b0;
+  const payers = [...(p.payers || [])]; if (rec.payer && !payers.some(x => x.toLowerCase() === rec.payer.toLowerCase())) payers.push(rec.payer);
+  const also = p.also || [], same = !!rec.tx && rec.tx === p.tx;      // the same announcement seen twice (identity = tx)
+  if (rec.v && !p.v) { rec.also = same ? also : [...also, alsoOf(p)].filter(a => a.tx !== rec.tx); rows[at] = rec; }      // a verified row wins (1159 M-1)
+  else if (!same && !(rec.tx && also.some(a => a.tx === rec.tx))) p.also = [...also, alsoOf(rec)];
+  rows[at].b0 = b0; rows[at].payers = payers;
 };
 export const FETCH_TIMEOUT_MS = 15000;
 export const timeoutSignal = (ms = FETCH_TIMEOUT_MS) => {     // 1101 L-5: no chain/API fetch may hang forever. 1109 I-3: old browsers (no AbortSignal.timeout) get an AbortController + timer instead of no timeout at all
