@@ -1,7 +1,7 @@
 /* Browser E2E on an anvil fork: drives the REAL web/app.html + app.js in headless Chrome over the DevTools Protocol.
    Run: node test_browser_e2e.mjs                 Robinhood Chain fork, StealthPay (src/, v4) deployed on the fork, rh.pq switched on in the served chains.js
         E2E_CHAIN=base node test_browser_e2e.mjs  Base fork, the REAL deployed StealthPay v4 (web/chains.js base.stealthPay, pq: true, NOT patched),
-                                                  checked to run exactly the code of src/StealthPay.sol; server env STEALTHPAY=v4,v3 + STEALTHPAY_LEGACY=v2 as in prod
+                                                  checked to run exactly the code of src/StealthPay.sol; server env STEALTHPAY=v4,v3 + STEALTHPAY_LEGACY=v2 + STEALTHPAY_V5 (chains.js base.stealthPayV5) as in prod
    (needs anvil, python3, Google Chrome; env CHROME=/path to override, RH_FORK / BASE_FORK = fork RPC). Nothing goes to the live chain.
    Layout: anvil fork -> real indexer (python) + real relayer (node) -> tiny HTTP server emulating nginx (server/deploy/stealth-<chain>.conf)
    serving web/ with chains.js patched only in rpc/rpcs (the page's own chain reads go to the fork through SITE/rpc) -> Chrome with a fake
@@ -195,12 +195,15 @@ try {
 
   // indexer + relayer as real processes
   const pagesDir = path.join(tmp, "pages");
-  const SPENV = CH === "base" ? { STEALTHPAY: SP + "," + CFG.spOld, STEALTHPAY_LEGACY: CFG.spLegacy, STEALTH_HEAD_MODE: "latest" } : { STEALTHPAY: SP + ",0x" + "77".repeat(20) };   // v4,v3 list as in the prod env
+  const V5 = CH === "base" ? (await import("../web/chains.js")).CHAINS.base.stealthPayV5 : "";   // as shipped: since 09.12 the page pays Base through the deployed v5
+  const PAY = V5 ? getAddress(V5) : SP;   // the contract the page and the relayer pay through
+  if (V5) ok("Base v5 " + V5 + " (web/chains.js as shipped) has code on the fork", (await rpc("eth_getCode", [V5, "latest"])).length > 1000);
+  const SPENV = CH === "base" ? { STEALTHPAY: SP + "," + CFG.spOld, STEALTHPAY_LEGACY: CFG.spLegacy, STEALTH_HEAD_MODE: "latest", ...(V5 ? { STEALTHPAY_V5: V5 } : {}) } : { STEALTHPAY: SP + ",0x" + "77".repeat(20) };   // v4,v3 list as in the prod env
   const idx = spawn("python3", ["-B", path.join(HERE, "stealth_indexer.py")], { env: { ...process.env, STEALTH_CHAIN: CH, STEALTH_KNOWN_SAFE: "0", STEALTH_RPC: RPC, ...SPENV, STEALTH_PORT: String(IPORT), STEALTH_DB: path.join(tmp, "ann.db"),
     STEALTH_START_BLOCK: String(startBlock), STEALTH_CONFIRMATIONS: "1", STEALTH_RECONCILE_EVERY: "2", STEALTH_POLL: "1", STEALTH_PAGES_DIR: pagesDir, STEALTH_PAGES_MARGIN: "0", STEALTH_BAL_TTL: "1" }, stdio: ["ignore", "pipe", "inherit"] });
   procs.push(idx); let idxLog = ""; idx.stdout.on("data", d => { idxLog = (idxLog + d).slice(-1500); });
   const rk = generatePrivateKey(), relayerAddr = privateKeyToAccount(rk).address; await rpc("anvil_setBalance", [relayerAddr, toHex(10n ** 18n)]);
-  const rp = spawn("node", [path.join(HERE, "relayer.mjs")], { env: { ...process.env, STEALTH_ENV_ONLY: "1", STEALTH_CHAIN: CH, STEALTH_RPC: RPC, STEALTHPAY: SPENV.STEALTHPAY, RELAYER_KEY: rk, STEALTH_RELAY_PORT: String(RPORT), STEALTH_INDEXER: IDX,
+  const rp = spawn("node", [path.join(HERE, "relayer.mjs")], { env: { ...process.env, STEALTH_ENV_ONLY: "1", STEALTH_CHAIN: CH, STEALTH_RPC: RPC, STEALTHPAY: SPENV.STEALTHPAY, ...(SPENV.STEALTHPAY_V5 ? { STEALTHPAY_V5: SPENV.STEALTHPAY_V5 } : {}), RELAYER_KEY: rk, STEALTH_RELAY_PORT: String(RPORT), STEALTH_INDEXER: IDX,
     STEALTH_RELAY_STATE: path.join(tmp, "st.json"), STEALTH_RELAY_LOG: path.join(tmp, "r.log"), STEALTH_RELAY_PAY_FEE: String(FEE), STEALTH_RELAY_PAY_FEE_MIN: String(FEE), STEALTH_RELAY_FEE_MIN: "0",
     STEALTH_RELAY_MIN_USDC: "100000", STEALTH_RELAY_GAS_BUDGET_WEI: "1000000000000000000", STEALTH_RELAY_MAX_PER_IP: "1000", STEALTH_RELAY_STUCK_S: "20" }, stdio: ["ignore", "pipe", "inherit"] });
   procs.push(rp); await new Promise(r => rp.stdout.on("data", d => { if (String(d).includes("stealth relayer")) r(); }));
@@ -208,7 +211,7 @@ try {
   await until(() => fs.existsSync(path.join(pagesDir, "manifest.json")), "initial manifest", 30000);
   await startSite(SP, pagesDir);
   const st = await (await fetch(SITE + "/stealth-api/" + CH + "/relay/stats")).json();
-  ok("nginx emulation: relay/stats reachable, pay enabled, fee 0.05", st.pay_enabled === true && st.stealthpay === SP && st.pay_fee === String(FEE), JSON.stringify({ pay_fee: st.pay_fee }));
+  ok("nginx emulation: relay/stats reachable, pay enabled, fee 0.05", st.pay_enabled === true && st.stealthpay === PAY && st.pay_fee === String(FEE), JSON.stringify({ pay_fee: st.pay_fee }));
   ok("nginx emulation: non-API path is 404", (await fetch(SITE + "/stealth-api/" + CH + "/nope")).status === 404);
 
   // Chrome
@@ -220,7 +223,7 @@ try {
 
   const R = await openPage(browser, "receiver", recvPk), Y = await openPage(browser, "payer", payerPk);
   await R.goto(SITE + "/stealth/app.html?chain=" + CH);
-  ok("page loaded for " + CH + " with StealthPay " + SP, (await R.text("sp-addr")) === SP, await R.text("sp-addr"));
+  ok("page loaded for " + CH + " with StealthPay " + PAY, (await R.text("sp-addr")) === PAY, await R.text("sp-addr"));
   await sleep(300); ok("wallet auto-detected via eth_accounts", (await R.text("wbtn")).startsWith(recvA.slice(0, 6).toLowerCase()), await R.text("wbtn"));
 
   // ---- 1. receiver derives keys
@@ -335,7 +338,7 @@ try {
   await until(async () => /^Paid\./.test(await Y.text("send-hint")) || /bad/.test(await Y.eval("document.getElementById('send-hint').className")), "v1 payment finished", 90000, 300).catch(async e => { console.log("  v1 pay hint:", await Y.text("send-hint"), "| calls", JSON.stringify(Y.counts), "| errors", Y.errors.join(" ; ").slice(0, 300)); throw e; });
   ok("payer: v1 link paid gasless", /^Paid\. tx 0x[0-9a-f]{10}/.test(await Y.text("send-hint")), (await Y.text("send-hint")).slice(0, 100));
   { const l = (await pub.getLogs({ address: ANNOUNCER, fromBlock: BigInt(startBlock) })).at(-1);
-    ok("v1 link: announced through the same StealthPay with scheme 1 and a 33-byte key", !!l && BigInt(l.topics[1]) === 1n && getAddress("0x" + l.topics[3].slice(26)) === SP && BigInt("0x" + l.data.slice(2 + 128, 2 + 192)) === 33n, l && l.topics[1]); }
+    ok("v1 link: announced through the same StealthPay with scheme 1 and a 33-byte key", !!l && BigInt(l.topics[1]) === 1n && getAddress("0x" + l.topics[3].slice(26)) === PAY && BigInt("0x" + l.data.slice(2 + 128, 2 + 192)) === 33n, l && l.topics[1]); }
   await rpc("anvil_mine", ["0x4"]); await sleep(1500);
   const sC = await until(async () => { const x = await scan(R); return /, 2 are yours/.test(x) ? x : null; }, "both payments visible", 40000, 500).catch(() => "");
   const listC = await R.eval("document.getElementById('pay-list').innerText");
