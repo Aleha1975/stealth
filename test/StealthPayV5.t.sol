@@ -204,6 +204,10 @@ contract StealthPayV5Test is Test {
         StealthPayV5.Authorization memory a = _auth(pay3, pk, 10e6, address(0xBEEF00), key, 0x01, 10e6, relayer);
         vm.expectRevert(StealthPayV5.BadFee.selector); pay3.payWithAuthorization(address(tok3), 10e6, address(0xBEEF00), key, 0x01, 10e6, relayer, a);
         vm.expectRevert(StealthPayV5.BadFee.selector); pay3.payWithAuthorization(address(tok3), 10e6, address(0xBEEF00), key, 0x01, 1, address(pay3), a);
+        // audit 1302 L-10: the fee may not go to the stealth address itself (the announcement would show less than it received)
+        StealthPayV5.Authorization memory a2 = _auth(pay3, pk, 10e6, address(0xBEEF00), key, 0x01, 1e6, address(0xBEEF00));
+        vm.expectRevert(StealthPayV5.BadFee.selector); pay3.payWithAuthorization(address(tok3), 10e6, address(0xBEEF00), key, 0x01, 1e6, address(0xBEEF00), a2);
+        assertFalse(pay3.usedBy(address(0xBEEF00), vm.addr(pk)));
     }
     function test_reentry_refused() public {
         address s2 = address(0xBEE2); address s = address(0xBEEF00);

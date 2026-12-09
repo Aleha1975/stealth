@@ -22,7 +22,11 @@ pragma solidity 0.8.26;
 ///      that calls used(address) on v5 fails loudly instead of reading a wrong answer).
 ///      Residuals: (1) the payer itself can still make its own relayed call revert (cancel the authorization, move the
 ///      tokens away, or pay the same X from the same account first); (2) a rebasing or blocklisting TOKEN can still revert a
-///      payment (nothing is lost); (3) TOKEN is trusted to behave as the chosen real token (USDC/USDG).
+///      payment (nothing is lost); (3) TOKEN is trusted to behave as the chosen real token (USDC/USDG); (4) audit 1302 L-6:
+///      "payer" is msg.sender, so everyone who pays through one SHARED caller contract (e.g. Multicall3) is one payer and can
+///      latch the pair for the others: a payer must call this contract from an account only it controls; batching integrators
+///      must use payWithAuthorization (keyed on auth.from). Tokens sent to this contract directly cannot be recovered (no rescue
+///      function), and an issuer block of this address stops the token paths for everyone (audit 1302 I-3).
 /// @notice Pay an ERC-20 or ETH to a one-time (ERC-5564) stealth address and publish the announcement in the same
 ///         transaction. No owner, no upgrade, no protocol fee, no balance kept. The announcement follows the ERC-5564
 ///         metadata layout: view tag (1 byte) | function selector (4) | token (20) | amount (32); for ETH the token is
@@ -107,7 +111,8 @@ contract StealthPayV5 {
         uint256 fee, address feeRecipient, Authorization calldata auth
     ) external lock {
         if (amount == 0) revert ZeroAmount();
-        if (fee >= amount || (fee != 0 && (feeRecipient == address(0) || feeRecipient == address(this)))) revert BadFee();
+        // audit 1302 L-10: feeRecipient == stealthAddress would make X receive `amount` while the announcement says amount - fee
+        if (fee >= amount || (fee != 0 && (feeRecipient == address(0) || feeRecipient == address(this) || feeRecipient == stealthAddress))) revert BadFee();
         if (token != TOKEN) revert UnsupportedToken(token);
         // auth.from is proven by the token (signature of `from`, from != 0) inside _receive; a wrong one reverts the whole
         // call, latch included.
