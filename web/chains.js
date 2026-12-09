@@ -16,7 +16,7 @@ export const CHAINS = {
     explorer: "https://basescan.org", explorerName: "Basescan",
     stealthPay: "0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf",   // v4 (quantum-private scheme 0x4C5051 = 5001297), Base block 67193026, Sourcify exact match. v3 0xC07f54984AbDa1EF76DaB6F602270B76a04E916d (block 53408013) and v2 0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76: their payments are still scanned and withdrawn (neither depends on this address)
     pq: true,                                            // StealthPay v4: v2 links are paid quantum-private
-    stealthPayV5: "",                                    // StealthPay v5: empty until deployed (see the header)
+    stealthPayV5: "0xB26ADed92197dF57A435cF1122e26E2317719D41",      // StealthPay v5 on Base, deployed 2026-12-09 block 68193833 (ops/deploy_v5_base.md)
     rpc: "https://mainnet.base.org",
     block_ms: 2000,                                      // block time in ms (the measured value of server/chains.json): zec-hop.js treats an RPC tip more than 60 s of blocks behind the indexer head as lagging (audit 1182 L-3)
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"],   // read fail-over order (zec-hop.js rpcCall); rpc stays the primary for everything else
