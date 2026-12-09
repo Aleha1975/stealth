@@ -116,6 +116,13 @@ def set_coef(ek: bytes, j: int, v: int) -> bytes:
     return bytes(b)
 
 
+def seed_clash(m: bytes) -> bool:
+    """Audit 1302 L-13 / 1304 I-5: the phrase of m would also pass the BIP-39 checksum (SHA-256(m)[0] == our check byte, 1 in 256).
+    Such an m is never created (draw again) and such a phrase is refused at restore, so a wallet seed is always refused."""
+    import hashlib
+    return hashlib.sha256(m).digest()[0] == keccak(b"loophole/st3/phrase" + m)[0]
+
+
 def phrase(m: bytes, words) -> str:
     bits = "".join(format(x, "08b") for x in m + bytes([keccak(b"loophole/st3/phrase" + m)[0]]))
     return " ".join(words[int(bits[i:i + 11], 2)] for i in range(0, 264, 11))
@@ -131,6 +138,7 @@ def st3_vectors():
         account = keccak(b"st3 vector account %d" % i)[-20:]
         spend, view, ek, dk, d, z = st3_keys(m, rs, account)
         assert ek_ok(ek)
+        assert not seed_clash(m), "a reference vector whose phrase passes BIP-39"      # 1304 I-5
         sp, vp = PrivateKey(spend).public_key.format(compressed=True), PrivateKey(view).public_key.format(compressed=True)
         payload = b"\x03" + sp + vp + ek
         eph_priv, km = keccak(b"st3 vector eph %d" % i), keccak(b"st3 vector kem m %d" % i)

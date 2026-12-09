@@ -80,8 +80,11 @@ reading a wrong answer).
 - The latch-before-verification argument relies on the token (I-1): it reverts unless `auth.from` signed, requires
   `to == msg.sender`, uses each `(from, nonce)` once and rejects a zero signer. Known for USDC; for USDG it must be
   shown by a fork test against the real token before Robinhood Chain is switched (section 8).
-- Smart-contract and EIP-7702 wallets cannot use the gasless path (the relayer accepts only an ECDSA signature that
-  recovers to `from`); they use `payToken` (audit 1302 I-2). `NotFresh` covers four cases (low address, the contract,
+- The relayer accepts only an ECDSA signature that recovers to `from`. That does not keep wallets with code out: an
+  EIP-7702-delegated EOA signs with its own key and passes, and on a token that checks signers with code through
+  ERC-1271 the wallet's code decides at inclusion time. Neither the contract nor the relayer reads `getCode(from)`, so
+  such a payer can make the relayer's transaction revert at the relayer's gas cost; only the payer's own payment is
+  affected (the documented self-griefing residual, audit 1304 L-14). Contract wallets should use `payToken`. `NotFresh` covers four cases (low address, the contract,
   an address with code, a used pair); off-chain code reads `usedBy` to tell them apart (I-4).
 
 ## 5. Indexer, relayer and web: what changes
@@ -99,9 +102,11 @@ The announcement and event format is identical, so the indexer needs no schema c
     `AuthorizationUsed` authorizer (when present) must be the same address. Zero-value Transfers never count. For an
     ETH row the payer is `tx.from` only when the transaction went straight to the pay contract; through any other
     contract no payer is stored (empty), so nobody can be named as payer by a zero-value `transferFrom`.
-  - Served pay contracts are remembered (`meta.pay_contracts`, audit 1302 M-5): a contract that has rows can never
-    silently leave the config; the indexer refuses to start and names the address. Moving it to `STEALTHPAY_LEGACY` is
-    the rollback; `STEALTH_DROP_PAY_CONTRACTS=<addr>` drops one on purpose for one start.
+  - Configured pay contracts are recorded at every start (`meta.pay_contracts`, audit 1302 M-5, 1304 M-2), not on their
+    first row: one can never silently leave the config (the indexer refuses to start and names it), and one that is
+    new to a database with a head needs `STEALTH_NEW_PAY_FROM_BLOCK` once (re-read from its deploy block, its rows'
+    payer and paid recomputed). Rollback = `STEALTHPAY_V5=off` and append v5 to `STEALTHPAY` (section 8);
+    `STEALTH_DROP_PAY_CONTRACTS=<addr>` drops one on purpose for one start.
 - Relayer (`server/relayer.mjs`): when v5 is configured it is the pay contract; the freshness read before gas is
   `usedBy(stealth, auth.from)` instead of `used(stealth)`; `VERSION()` must answer 5 before the first payment
   (a wrong address pauses payments, nothing is sent), and its `TOKEN()` / `ANNOUNCER()` must be this chain's
@@ -149,6 +154,11 @@ calldata and the `feeRecipient != stealthAddress` check of audit 1302 L-10). Cal
 
 ## 8. Deploy (not done)
 
+The script's broadcast gate runs inside `run()`. A `forge script --resume` may resend a saved sequence without running it
+again, and `vm.envOr` also reads a project `.env`; a set `DEPLOYER_KEY` takes priority over `--account` / `--ledger`.
+So the gate is a guard against a mistyped command, not a control: the on-chain step below follows every broadcast and
+every resume (audit 1304 L-15).
+
 `script/DeployStealthPayV5.s.sol` simulates by default; `--broadcast` additionally needs
 `V5_DEPLOY_CONFIRM=deploy-v5-<chainid>`, passed inline on the broadcast command only (never exported or kept in a sourced
 file); prefer a keystore or hardware signer to `DEPLOYER_KEY` (audit 1302 I-5). The token and announcer come from a
@@ -161,13 +171,40 @@ Mandatory on-chain step before any config change (L-9):
    (Sourcify exact match).
 2. Robinhood Chain only: a fork test against the real USDG implementation that asserts three reverts with `usedBy`
    unchanged (wrong signer, a direct `receiveWithAuthorization` from a non-payee, a reused nonce); record the token
-   implementation address (I-1).
+   implementation address (I-1). Also (audit 1304 L-16): two different signers with the SAME nonce both succeed
+   (nonce state is per authorizer); a changed `amount`, `validAfter` or `validBefore` reverts; record the order of
+   USDG's `AuthorizationUsed` and `Transfer` logs (the indexer expects `AuthorizationUsed` right before the `Transfer`,
+   as USDC emits them) and add a receipt in that order to the indexer test.
+3. Audit 1304 L-17: one small live `payToken` and one live `payWithAuthorization` through the new address on each chain
+   (the indexer started with it, section "Switch" step 1) before the page or relayer is switched. On chain 4663 (Orbit)
+   broadcast with a gas-limit margin (`--gas-estimate-multiplier 200`): forge's estimate may omit the parent-chain cost.
 
-Switch: stop the relayer's pay endpoint for at least 15 minutes (`PAY_VALID_S`, L-7), then in one change set
-`web/chains.js` `stealthPayV5`, `server/chains.json` `stealthpay_v5` (or env `STEALTHPAY_V5`), keep `STEALTHPAY=<v4>,<v3>`
-for the old contracts, restart relayer and indexer.
+Switch, in this order (audit 1304 M-2; each step waits for the one before):
+1. Indexer first: set `STEALTHPAY_V5` (or `server/chains.json` `stealthpay_v5`), keep `STEALTHPAY=<v4>,<v3>`, and start it
+   once with `STEALTH_NEW_PAY_FROM_BLOCK=<v5 deploy block>`. A pay contract new to a database that already has a head
+   is refused without it: the indexer goes back to that block, re-reads it, and recomputes payer and paid of that
+   contract's rows (PQ rows through a contract the indexer did not know were dropped, scheme-1 rows got `tx.from`).
+   Remove the variable afterwards. Confirm `/head` advances and the start line lists v5.
+2. Once, on every indexer that ran before the 1302 payer rule: `stealth_indexer.py --refill-payers` (service stopped).
+   Old rows keep the payer of the first-Transfer rule until then (audit 1304 L-1); the indexer logs an ALERT at each
+   start until it has been run. It also rewrites the static pages.
+3. Pause the relayer's pay endpoint for at least 15 minutes: `STEALTH_PAY_PAUSE=1` and restart. Stats then say
+   `pay_enabled: false`, so the page asks for no signature (`PAY_VALID_S`, L-7, audit 1304 L-11). The relayer refuses a v5
+   authorization that lives longer than 15 minutes (+120 s skew); a v4 authorization is not capped, which is why the
+   pause is needed.
+4. Relayer: set `STEALTHPAY_V5` in its env (or rely on `chains.json`), remove `STEALTH_PAY_PAUSE`, restart. Its start
+   line names the pay contract and where it came from (audit 1304 L-12); a definite identity mismatch pauses payments
+   at start-up with an ALERT and `pay_paused` in stats (L-10).
+5. Publish the page with `web/chains.js` `stealthPayV5` last.
 
-Rollback (audit 1302 M-5): never remove v5 from the indexer. Stop the pay endpoint for 15 minutes, empty the page's
-`stealthPayV5` and the relayer's v5 value, and put the v5 address into the indexer's `STEALTHPAY_LEGACY` (and the
-relayer's `STEALTHPAY` list as a previous contract, so a stuck send to it can still be replaced). The indexer refuses to
-start if a served pay contract is missing, so a rollback done the old way stops loudly instead of hiding v5 payments.
+Rollback (audit 1302 M-5, 1304 L-12/L-13): never remove v5 from the indexer. Publish the page without
+`stealthPayV5`, pause the pay endpoint for 15 minutes (`STEALTH_PAY_PAUSE=1`), then in BOTH env files set
+`STEALTHPAY_V5=off` (an empty value falls through to `chains.json`) and append the v5 address to `STEALTHPAY` as a
+previous contract (`STEALTHPAY=<v4>,<v3>,<v5>`): one edit serves the indexer (v5 rows stay ours) and the relayer (a stuck
+send to v5 can still be replaced). `STEALTHPAY_LEGACY` is read by the indexer only. On a chain where v5 is the only pay
+contract (`STEALTHPAY=<v5>`, audit 1304 L-3) the relayer then finds a v5 that is not configured as v5 and keeps payments
+paused, which is the rollback there; the indexer still indexes it. The indexer refuses to start if a pay contract it
+served is missing, and also if a new one appears without `STEALTH_NEW_PAY_FROM_BLOCK` (above), so a rollback or a switch
+done in the wrong order stops loudly instead of hiding v5 payments. `STEALTH_DROP_PAY_CONTRACTS` is for one start only;
+the indexer logs an ALERT on every start while it is set (audit 1304 L-2). When the pay-contract set changes, the static
+history pages are rewritten (their `verified` follows the set) and the manifest version goes up.

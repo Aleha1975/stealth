@@ -1,4 +1,4 @@
-# StealthPay v5 and st3 links: status of audit 1302 findings and accepted residuals
+# StealthPay v5 and st3 links: status of audits 1302 and 1304 and accepted residuals
 
 Code: branch `v5-st3`. StealthPay v5 (`src/StealthPayV5.sol`) is NOT deployed; `web/chains.js` `stealthPayV5` and
 `server/chains.json` `stealthpay_v5` stay empty. Design and rollback: `docs/stealthpay-v5.md`; st3: `docs/pq-seed-v3.md`.
@@ -47,3 +47,50 @@ Code: branch `v5-st3`. StealthPay v5 (`src/StealthPayV5.sol`) is NOT deployed; `
 - **I-7 (rest).** The 120-second post-withdraw balance cap can hide a second payment that lands in that window until
   it expires (next scan); `paymentNonce` does not include `amount` (only one of two such signatures can execute; the
   page derives a new address per attempt).
+
+## Audit 1304 (round 2 review of a442fb2)
+
+### Fixed in round 3
+
+| Finding | Change | Regression test |
+|---|---|---|
+| M-1 same-tab `#to=` kept the old receiver | `hashchange` / `popstate` re-read the URL link into the field, re-run `showScheme`, reload for another chain; at pay time a field filled from the URL is refused if the URL now holds another link | `test_browser_e2e.mjs` (same-tab `#to=` replaces the receiver, rh and base), `test_web_units.mjs` "1304 M-1" |
+| M-2 contract unknown to the indexer while paid through | Every configured pay contract is recorded at start-up; a contract new to a database with a head is refused until `STEALTH_NEW_PAY_FROM_BLOCK` is given once (head rewound to it, its rows' payer/paid recomputed); docs section 8 order: indexer, relayer, page | `test_indexer_audit.py` "1304 M-2" (6 checks incl. the wrong-way rollback) |
+| L-1 old rows keep the round-1 payer | `--refill-payers` mandatory step in section 8; ALERT at each start until it ran (meta flag) | doc + log |
+| L-2 static pages / drop variable | Pages rewritten and version bumped when the pay-contract set changes; ALERT on each start while `STEALTH_DROP_PAY_CONTRACTS` is set | `test_indexer_audit.py` |
+| L-3 rollback on a v5-only chain | Start error names the case; section 8 documents it (relayer stays paused) | doc |
+| L-4 restore compare rejected `#to=` links | Compare goes through `linkFromInput`, then `parseMetaV3` | `test_web_units.mjs` "1304 L-4" |
+| L-5 own-gas fingerprint confirm unreachable | Condition `m.fp && (own \|\| token !== "TOKEN")` | `test_web_units.mjs` "1302 M-3" (updated) |
+| L-6 automatic re-sign on an unconfirmed "used" | v5 with both reads false: stop, say the signature stays valid until its expiry; no retry | `test_web_units.mjs` "1304 L-6" |
+| L-7 stale revert follow-up | Authorization read at the receipt's block; when unused, the page says the signature stays valid and may be public until HH:MM | `test_web_units.mjs` "1304 L-7/L-8" |
+| L-8 relayed success not tied to the payer | Success needs the payer's own `AuthorizationUsed`; the follow-up also runs for a mined-but-unexpected receipt | `test_web_units.mjs` "1304 L-7/L-8" |
+| L-9 no warning without fingerprint | On a `pq` chain a link without fingerprint says so under the field and in the confirmation | `test_web_units.mjs` "1304 L-9" |
+| L-10 per-request pause | Start-up probe; a definite mismatch pauses for good: `pay_enabled: false`, `pay_paused`, ALERT, refusal before any RPC read | `test_v5_e2e.mjs` "1304 L-10" |
+| L-11 (part) 15-minute rule | `STEALTH_PAY_PAUSE=1` (stats `pay_enabled: false`); v5 authorizations longer than 900 s + 120 s refused | `test_web_units.mjs` "1304 L-11/L-12" |
+| L-12 no env off switch | `STEALTHPAY_V5=off` (indexer and relayer); relayer start line names the pay contract and its source | `test_indexer_audit.py`, `test_web_units.mjs` |
+| L-13 rollback line omitted the relayer | Env examples and section 8: `STEALTHPAY_V5=off` and append v5 to `STEALTHPAY` | doc |
+| L-14 payer with code | Design note corrected (delegated EOAs pass; self-griefing only) | doc |
+| L-15 resume gate | Section 8: the gate is not a control; the on-chain step follows every broadcast and resume | doc |
+| L-16 (docs) USDG test list | Section 8: same nonce from two signers, changed amount/window, USDG log order into the indexer test | doc |
+| L-17 deployment checklist | Section 8: live smoke `payToken` + `payWithAuthorization` per chain before the switch; gas margin on 4663 | doc |
+| I-3 leftover payer paths | No log position or no `rc.to`: nobody is named | `test_indexer_audit.py`, `test_web_units.mjs` |
+| I-5 BIP-39 rule only in JS | `seed_clash()` in `pq_ref.py`, normative paragraph in `docs/pq-seed-v3.md`, vectors asserted clean | `test_pq.mjs` (vectors) |
+| I-6 (part) | Scan message spacing; a failed compare clears the phrase | `test_web_units.mjs` "1304 I-6" |
+
+### Accepted / open, with reasons
+
+- **L-11 (rest).** v4 authorizations are not capped by the relayer (old clients and the fork suite sign 1 h; a cap would
+  change v4 behaviour in production); the 15-minute `STEALTH_PAY_PAUSE` in section 8 covers the switch. The watcher does
+  not persist `validBefore` for a stuck send; a re-broadcast of an expired authorization reverts at the relayer's gas
+  cost only. Left for the relayer budget work (out of this scope).
+- **L-14 (code).** No `getCode(from)` read: one more RPC per request in the relayer's budgeted path and a contract
+  change would re-open the gas/ABI review; the effect is self-griefing of the relayer's gas, bounded by its budget.
+- **L-16 (proof).** The USDG properties can only be shown on a fork of the real token, which is the precondition in
+  section 8. Adding `auth.from` to `paymentNonce` would remove the dependency; kept for a decision with the deploy
+  (changes the signed nonce format the page and relayer compute).
+- **I-1 self-payment.** Only the key holder of X can do it and nobody else is misled; kept out of the contract to avoid
+  a bytecode change in a converging round.
+- **I-2** announcer code-hash pin: optional; the script's table is the control. **I-4** "used or cancelled" and the
+  block-rate span: worst case is a "check before paying again" message. **I-6 (rest)** fragment in browser history,
+  Announcer copies counted as unverified rows: by design. **I-7** different amount for one nonce: self-inflicted, nothing
+  double-spent. **I-8** reverting `TOKEN()`/`ANNOUNCER()` read: fails closed. **I-9** Solidity notes: by design.
