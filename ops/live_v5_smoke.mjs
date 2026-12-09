@@ -52,6 +52,9 @@ if (pb < RAW) throw new Error("the payer holds less than " + RAW + " USDC units"
 // 1. receiver: st3 keys (fresh secret, the payer's own wallet signature as rs, like the page) and link
 const sig = sc.signKeyRequestWith(sc.unhex(PK.startsWith("0x") ? PK : "0x" + PK), payer.address);
 const rs = pq.canonicalRS(sig), m = await pq.newSt3SecretSafe();
+// keep the receiver secret (never printed) so the payment stays withdrawable if a later step fails
+{ const dir = path.join(process.env.HOME, ".stealth", "smoke"); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const f = path.join(dir, "st3-" + Date.now() + ".json"); fs.writeFileSync(f, JSON.stringify({ m: Buffer.from(m).toString("hex"), account: payer.address }), { mode: 0o600 }); log("1 receiver secret saved to", f); }
 const keys = pq.st3KeysFrom(m, rs, payer.address), link = pq.metaAddressV3(keys, "base"), parsed = pq.parseAnyMeta(link);
 log("1 st3 link", link.slice(0, 20) + "…", "fingerprint", parsed.fp);
 if (parsed.fp !== keys.fp) throw new Error("fingerprint mismatch");
@@ -71,7 +74,7 @@ if (!pr.hash) throw new Error("the relayer did not send the payment");
 const r1 = await pub.waitForTransactionReceipt({ hash: pr.hash, timeout: 180000 });
 log("2 pay tx", pr.hash, r1.status, "block", r1.blockNumber, "gas", r1.gasUsed);
 if (r1.status !== "success") throw new Error("the payment reverted");
-const got = await bal(d.stealth);
+const got = await pub.readContract({ address: USDC, abi: erc, functionName: "balanceOf", args: [d.stealth], blockNumber: r1.blockNumber });   // at the receipt block (a load-balanced RPC can lag)
 log("2 stealth balance", got.toString(), got === RAW - fee ? "(= amount - fee)" : "(MISMATCH)");
 if (got !== RAW - fee) throw new Error("the one-time address did not receive amount - fee");
 
