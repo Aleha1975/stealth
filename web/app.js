@@ -129,7 +129,7 @@ $("btn-keys").addEventListener("click", once(async () => {
       if (k1.legacy && metaAddress(k1.legacy, C.key) === prev) legacyOnly = true;
       else throw new Error("Refused: these keys differ from the ones this account derived before on this device (stored meta-address " + prev.slice(0, 18) + "…). Nothing was activated and the stored value was kept. Payments sent to the old link are reachable only with the old keys: check that you picked the same wallet account. To start over on purpose, clear this site's data in the browser.");
     }
-    k1.rs = canonicalRS(sig); k1.st3 = [];      // st3 (docs/pq-seed-v3.md): the key-request r||s is one input of the st3 keys; the st3 sets are added by Create / Restore, in memory only
+    k1.rs = canonicalRS(sig); k1.st3 = keys && keys.rs && hex(keys.rs) === hex(k1.rs) && keys.st3 ? keys.st3 : [];      // st3 (sets kept when the same account derives again) (docs/pq-seed-v3.md): the key-request r||s is one input of the st3 keys; the st3 sets are added by Create / Restore, in memory only
     keys = k1;
     if (!prev) try { localStorage.setItem("stealth.meta." + acct, meta); } catch {}
     $("meta").textContent = meta2; $("paylink").textContent = location.origin + location.pathname.replace(/[^/]*$/, "") + "app.html?" + (C.key === pickChain("").key ? "" : "chain=" + C.key + "&") + "to=" + meta2;
