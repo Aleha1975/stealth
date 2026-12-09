@@ -16,6 +16,30 @@ Implemented (`web/stealth-pq.js`, `web/app.js`, `web/app.html`, `web/chains.js`;
   classic) and old-tag rows labelled; payer accepts st2 and st3, refuses st3 on `pq: false` chains before signing;
 - section 7 wording for mode 3a (without the backup-file and browser-unlock clauses, which are not built).
 
+Audit 1302 changes (round 2):
+- M-3: the payer sees the 80-bit fingerprint of the link that is actually paid, under the "to" field and in the
+  confirmation (own-gas payments ask before the wallet prompt), with the instruction to compare all 20 characters.
+- M-4: with no active st3 set the receive box always shows the st2 label and note (no st3 claim, no fingerprint of an
+  earlier account); an account change resets the st3 box.
+- L-11: only this site's own pay links are unwrapped (`#to=`, then `?to=`); a bare `st3:` text is never unwrapped,
+  so `st3:<a>?to=st3:<b>` is refused by the parser instead of paying `<b>`.
+- L-12: the phrase is hidden while it is typed back; paste and drop into the confirm field are refused; phrase fields
+  and the pending secret are cleared on Restore / Create, on an account change and on `pagehide`.
+- L-13: a secret whose phrase would also pass the BIP-39 checksum (`SHA-256(m)[0]` equal to our check byte, 1 in 256)
+  is never created (redrawn), and such a phrase is refused at restore, so a 24-word wallet seed is refused with
+  certainty. The phrase format itself is unchanged (existing vectors stay valid).
+- L-15: the scan works on one snapshot of the key sets and says when a set was added while it ran; a restore always
+  says "Scan again".
+- L-16: pay links carry the receiver's link in the fragment (`app.html#to=...`), which the browser does not send to the
+  web server; old `?to=` links keep working.
+- L-14 (accepted, stated here): on a chain without the PQ scheme the page offers no st3 box, so st3 keys are not
+  scanned there. An st3 key set rewrapped by hand as an st2 / classic link and paid on such a chain is not found by
+  the page; the funds stay derivable from phrase plus wallet with the reference code. The page never produces such a
+  link.
+- I-6 (accepted): a restore under another account or a wallet that signs the key request differently gives a valid
+  but different link; the page warns when the user gives the link or fingerprint to compare, or when this browser
+  created other fingerprints.
+
 Not implemented yet: the encrypted backup file and the passphrase or WebAuthn PRF local copy (both need Argon2id /
 WebAuthn PRF, not vendored), mode 3b (signature plus passphrase), the 10-word passphrase list and check word, and the
 Argon2id / backup-file / local-copy tests of section 8.
