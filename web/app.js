@@ -2,7 +2,7 @@ import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, 
 import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID, canonicalRS, st3KeysFrom, metaAddressV3, phraseFromSecret, secretFromPhrase, newSt3Secret, parseMetaV3, st3SeedClash, newSt3SecretSafe } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
 import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, freshCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
-import { CHAINS, pickChain, chainOfMeta, payContractOf, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta, st3Refusal, st3ReceiveText, pqRowLabel, st3FpText, receiveBoxText, linkFromInput, payLinkOf } from "./chains.js";
+import { CHAINS, pickChain, chainOfMeta, payContractOf, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta, st3Refusal, st3ReceiveText, pqRowLabel, st3FpText, receiveBoxText, linkFromInput, payLinkOf, urlToOf, fpLineOf } from "./chains.js";
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
@@ -47,9 +47,17 @@ document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click
   document.querySelectorAll(".pane").forEach(p => p.hidden = p.id !== "pane-" + b.dataset.pane);
 }));
 const q = new URLSearchParams(location.search), qh = new URLSearchParams(location.hash.replace(/^#/, ""));      // audit 1302 L-16: the receiver's link travels in the fragment (never sent to the server)
-const toIn = qh.get("to") || q.get("to");
+const toIn = urlToOf(location.search, location.hash);
+let toFromUrl = toIn || null;      // audit 1304 M-1: the receiver's link the field was filled with from the page URL
 if (toIn) { $("to-meta").value = toIn; document.querySelector('[data-pane="pay"]').click(); }
 else if (["receive", "payments", "pay"].includes(q.get("tab"))) document.querySelector('[data-pane="' + q.get("tab") + '"]').click();
+// audit 1304 M-1: a new #to= link opened in the same tab changes only the fragment (no reload): it replaces the receiver; a link for another chain reloads the page
+const onUrlTo = () => {
+  const t = urlToOf(location.search, location.hash); if (!t || t === toFromUrl) return;
+  if (pickChain().key !== C.key) { location.reload(); return; }
+  toFromUrl = t; $("to-meta").value = t; try { showScheme(); } catch {} say("send-hint", ""); document.querySelector('[data-pane="pay"]').click();
+};
+addEventListener("hashchange", onUrlTo); addEventListener("popstate", onUrlTo);
 
 // ---- wallet (payer path only talks to the wallet's own provider; reads go through our API)
 async function api(path) { const r = await fetch(API + path, { cache: "no-store", signal: timeoutSignal(30000) }); const d = await r.json().catch(() => ({})); if (!r.ok || d.error) throw Object.assign(new Error(d.error || ("api " + r.status)), { status: r.status, retryAfter: Number(r.headers.get("Retry-After")) || 0 }); return d; }
@@ -211,8 +219,8 @@ if ($("st3-box")) {
       const s = st3KeysFrom(m, keys.rs, acct);
       const cmp = $("st3-cmp").value.trim();
       if (cmp) {      // section 6: compare with the user's own link or fingerprint, instead of showing an empty scan
-        let want; try { want = fpNorm(/^st3:/.test(cmp) || /[?&]to=st3:/.test(cmp) ? parseMetaV3(/^st3:/.test(cmp) ? cmp : new URL(cmp).searchParams.get("to")).fp : cmp); } catch (e) { throw new Error("The link you gave to compare with is not valid: " + (e.message || e)); }
-        if (want.length < 8 || !fpNorm(s.fp).startsWith(want.slice(0, 20))) throw new Error("This phrase gives a different link (fingerprint " + s.fp + "). Nothing was added. Check the words, and that the same wallet account is connected.");
+        let want; try { const lk = linkFromInput(cmp, location.href); want = fpNorm(/^st3:/.test(lk) ? parseMetaV3(lk).fp : cmp); } catch (e) { $("st3-phrase-in").value = ""; throw new Error("The link you gave to compare with is not valid: " + (e.message || e)); }
+        if (want.length < 8 || !fpNorm(s.fp).startsWith(want.slice(0, 20))) { $("st3-phrase-in").value = ""; throw new Error("This phrase gives a different link (fingerprint " + s.fp + "). Nothing was added. Check the words, and that the same wallet account is connected."); }      // audit 1304 I-6: the phrase does not stay on screen
       }
       const r = st3Add(m, "restore"); $("st3-phrase-in").value = ""; $("st3-restore-box").hidden = true;
       const seen = st3FpsSeen(), note = !cmp && seen.length && !seen.includes(s.fp) ? " This browser did not create this link: check that its fingerprint " + s.fp + " is the one you shared." : "";
@@ -316,7 +324,7 @@ async function scan() {
   const unread = await refreshBalances(true);
   if (ETHOK) ethResolve().then(any => { if (any) render(); }).catch(() => {});
   checkLost().catch(() => {});      // 1130 G: in the background; a failure only means no card
-  const grew = (K.st3 || []).length !== N3 ? " A quantum-private link was added while this scan ran: press Scan again to include it." : "";      // audit 1302 L-15
+  const grew = (K.st3 || []).length !== N3 ? " A quantum-private link was added while this scan ran: press Scan again to include it. " : "";      // audit 1302 L-15 (1304 I-6: space before the count)
   const msg = grew + n + " announcements scanned, " + found.length + " are yours." + (found.some(f => f.legacy) ? " Some are under your legacy keys (withdraw only)." : "") + (unread ? " Balances of " + unread + " could not be read from the chain right now; scan again to retry." : "");
   if (head.lag != null && head.lag > 50) say("pay-hint", msg + " Index is " + head.lag + " blocks behind.", "warn"); else say("pay-hint", msg, unread || grew ? "warn" : "ok");
 }
@@ -1094,7 +1102,7 @@ async function payGasless({ amount, raw: rawIn = null, d, ephTail, tagWord, note
     try { paid = isUsedAnswer(await readChain("eth_call", [{ to: STEALTHPAY, data: freshCall(true, d.stealth, acct) }, "latest"], true)); } catch { paid = undefined; }
     if (mine === true) j.used = true;
     else if (paid !== false || mine !== false) throw new Error("The relayer says this wallet has already paid this one-time address" + (mine === undefined || paid === undefined ? " (the chain could not be read)" : "") + ". Do not pay again: check the explorer and your balance first.");
-    else throw new NotFreshError("That one-time address can no longer be paid from this wallet. Your earlier signature stays valid until " + new Date(validBefore * 1000).toLocaleTimeString() + " but cannot be used for anything else.");
+    else throw new Error("The relayer says this wallet has already paid this one-time address, but the chain shows neither. Your signature is still valid until " + new Date(validBefore * 1000).toLocaleTimeString() + " and the relayer holds it: it can still complete this payment. Do not sign again before then; check the explorer and your balance after that time.");      // audit 1304 L-6: no automatic new signature
   }
   if (!j.used && (!r.ok || j.error)) throw new Error((j.error || "relayer error") + ".");
   if (j.used) j.hash = await txOfLogs(authUsedFilter(USDC, acct, nonce, validBefore), () => true, PAY_LOST);      // audit 1302 M-1: by the payer's own authorization; v5 lets anyone add a later Paid(stealth)
@@ -1127,6 +1135,7 @@ $("token").addEventListener("change", calc);
 async function doPay(own) {
   try {
     if (!acct && !(await connect())) return;
+    { const u = urlToOf(location.search, location.hash); if (toFromUrl && u && u !== toFromUrl && $("to-meta").value === toFromUrl) throw new Error("The page address now holds another receiver's link than the one in the field. Nothing was sent. Reload the page and check the receiver."); }      // audit 1304 M-1
     const metaIn = linkFromInput($("to-meta").value, location.href);      // audit 1302 L-11: only this site's own pay links are unwrapped; a bare st3: link is never
     const uk = unknownChainOfMeta(metaIn);
     if (uk) throw new Error("This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.");      // audit 1296 L-9: never paid on this page's own chain instead
@@ -1134,7 +1143,7 @@ async function doPay(own) {
     if (mc && mc.key !== C.key) throw new Error("This meta-address is for " + mc.name + ". Open this page with ?chain=" + mc.key + " to pay it.");
     const m = parseAnyMeta(metaIn), memo = $("memo") ? $("memo").value.trim() : "";      // st3: strict parser, a damaged link (checksum) is refused here with its own message
     const r3 = st3Refusal(m.version, C); if (r3) throw new Error(r3);      // docs/pq-seed-v3.md section 6: an st3 link is never paid with scheme 1
-    if (m.fp && own && !confirm(st3FpText(m.fp) + "\n\nDoes it match what the receiver told you?")) throw new Error("Cancelled. Nothing was sent.");      // audit 1302 M-3 (own gas: the wallet prompt shows no text of ours)
+    if (m.fp && (own || $("token").value !== "TOKEN") && !confirm(st3FpText(m.fp) + "\n\nDoes it match what the receiver told you?")) throw new Error("Cancelled. Nothing was sent.");      // audit 1302 M-3 (own gas: the wallet prompt shows no text of ours)
     const pq = (m.version === 2 || m.version === 3) && !!C.pq;                         // v2 link on a chain with StealthPay v4: hybrid ECDH + ML-KEM (quantum-private); otherwise scheme 1 with the same spend/view keys
     if (memo && !pq) throw new Error(m.version === 2 ? "Encrypted notes need quantum-private payments, which are not enabled on " + C.name + " yet. Clear the note to pay." : "This is an older (v1) link: it cannot carry an encrypted note. Clear the note, or ask the receiver for a new link.");
     await ensureChain();
@@ -1149,7 +1158,7 @@ async function doPay(own) {
     for (let tries = 0; ; tries++) {
       d = pq ? deriveForPaymentPQ(m, { memo }) : (c => ({ ...c, eph: c.ephPub }))(deriveForPayment(m));
       say("send-hint", "Paying " + amount + " " + (token === "TOKEN" ? SYM : NAT) + " to a fresh address " + d.stealth.slice(0, 10) + "…" + (pq ? " (quantum-private, within the limits shown with the link)" : m.version === 2 ? " (classic: quantum-private payments are not enabled on " + C.name + " yet)" : ""));
-      try { tx = await payStealth({ token, amount, raw: a.send, d, own, note: pqSchemeNote(m.version, C) + (m.fp ? " " + st3FpText(m.fp) : "") }); break; }      // audit 1302 M-3: the fingerprint of the link actually paid      // audit 1296 L-8: the scheme is in the confirmation text and the wallet-prompt hint   // raw = exactly what leaves the wallet, no float round trip
+      try { tx = await payStealth({ token, amount, raw: a.send, d, own, note: pqSchemeNote(m.version, C) + (fpLineOf(m.fp, C) ? " " + fpLineOf(m.fp, C) : "") }); break; }      // audit 1302 M-3: the fingerprint of the link actually paid      // audit 1296 L-8: the scheme is in the confirmation text and the wallet-prompt hint   // raw = exactly what leaves the wallet, no float round trip
       catch (e) {
         if (!e || !e.notFresh || tries >= (token === "TOKEN" && !own ? 2 : 1)) throw e;
         const msg = SP_V5 ? "This wallet cannot pay that one-time address (the pay contract marks it used for this wallet). Nothing was spent. Use a new address and ask the wallet again?" : "The one-time address was already used by someone else. Nothing was spent. Use a new address and ask the wallet again?";      // audit 1302 L-1
@@ -1158,11 +1167,13 @@ async function doPay(own) {
       }
     }
     const want = token === "TOKEN" ? { stealthPay: STEALTHPAY, stealth: d.stealth, token: USDC, amount: own ? a.send : a.send - d.paidFee } : { stealthPay: STEALTHPAY, stealth: d.stealth, token: ETH_TOKEN, amount: a.send };
-    let rc = await waitReceipt(tx, x => hasPaid(x, want), token === "TOKEN" && !own);
-    if (!rc.ok && !rc.unexpected && d.authNonce) {      // audit 1302 L-5: our relayed copy reverted; the same signed payment may have landed in another transaction
-      let used; try { used = await authorizationUsed(rpcOne, USDC, acct, d.authNonce); } catch { used = undefined; }
-      if (used === true) { const h2 = await txOfLogs(authUsedFilter(USDC, acct, d.authNonce, d.authValidBefore), () => true, PAY_LOST); rc = await waitReceipt(h2, x => hasPaid(x, want)); }
-      else if (used === undefined) throw new Error("The relayed transaction reverted and the chain could not be read to see whether your payment went through another way (tx " + tx + "). Check the explorer and your balance before paying again.");
+    const mine = x => hasPaid(x, want) && (!d.authNonce || hasAuthUsed(x, { token: USDC, authorizer: acct, nonce: d.authNonce }));      // audit 1304 L-8: a relayed payment counts only with THIS payer's own authorization in the receipt
+    let rc = await waitReceipt(tx, mine, token === "TOKEN" && !own);
+    if (!rc.ok && d.authNonce) {      // audit 1302 L-5 / 1304 L-8: reverted, or mined without our payment: the same signed payment may have landed in another transaction
+      let used; try { used = await authorizationUsed(rpcOne, USDC, acct, d.authNonce, rc.block || "latest"); } catch { used = undefined; }      // audit 1304 L-7: state at the receipt's block
+      if (used === true) { const h2 = await txOfLogs(authUsedFilter(USDC, acct, d.authNonce, d.authValidBefore), () => true, PAY_LOST); rc = await waitReceipt(h2, mine); }
+      else if (used === undefined) throw new Error("The relayed transaction " + (rc.unexpected ? "did not record this payment" : "reverted") + " and the chain could not be read to see whether your payment went through another way (tx " + tx + "). Check the explorer and your balance before paying again.");
+      else throw new Error("The payment did not go through (tx " + rc.hash + "). Your signature stays valid until " + new Date(d.authValidBefore * 1000).toLocaleTimeString() + " and may now be public: anyone can still submit it. Wait until then before paying again, and check your balance first.");      // audit 1304 L-7
     }
     if (!rc.ok) throw new Error(rc.unexpected ? "the transaction is mined but the pay contract did not record this payment (tx " + rc.hash + "). Check the explorer." : "the payment reverted: " + tx);
     say("send-hint", "Paid. tx " + rc.hash.slice(0, 12) + "… The receiver will find it with their keys." + (pqPayNote(m.version, C) ? " " + pqPayNote(m.version, C) : ""), "ok");      // audit 1295 M-2: a v2 link paid without the PQ layer is said so
@@ -1198,7 +1209,7 @@ function showScheme() {
   if (s) { const uk = unknownChainOfMeta(s), mc = chainOfMeta(s);
     if (uk) t = "This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.";
     else if (mc && mc.key !== C.key) t = "This link is for " + mc.name + ".";
-    else { try { const pm = parseAnyMeta(s); t = pqSchemeNote(pm.version, C) + (pm.fp ? " " + st3FpText(pm.fp) : ""); } catch (e) { t = /^st[23]?:/.test(s) ? (e && e.message) || "not a valid link" : ""; } } }      // audit 1302 M-3 / L-11      // st3: a damaged link says so before any signature
+    else { try { const pm = parseAnyMeta(s); t = pqSchemeNote(pm.version, C) + (fpLineOf(pm.fp, C) ? " " + fpLineOf(pm.fp, C) : ""); } catch (e) { t = /^st[23]?:/.test(s) ? (e && e.message) || "not a valid link" : ""; } } }      // audit 1302 M-3 / L-11      // st3: a damaged link says so before any signature
   $("to-scheme").textContent = t;
 }
 $("to-meta").addEventListener("input", showScheme); showScheme();

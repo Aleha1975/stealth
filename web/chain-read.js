@@ -89,9 +89,9 @@ export async function fetchBatch(fetchFn, url, calls) {
 }
 const AUTH_STATE = "0xe94a0102";          // authorizationState(address,bytes32)
 /** Is this EIP-3009 authorization (authorizer, nonce) used (or cancelled) on the token? */
-export async function authorizationUsed(rpc, token, authorizer, nonce) {
+export async function authorizationUsed(rpc, token, authorizer, nonce, tag = "latest") {      // audit 1304 L-7: `tag` = a block number (hex) reads the state AT that block, never an endpoint's older "latest"
   if (!isAddr(authorizer) || !isHash(nonce)) throw new Error("bad authorization");
-  return word(await rpc("eth_call", [{ to: token, data: AUTH_STATE + pad(authorizer) + nonce.slice(2).toLowerCase() }, "latest"])) !== 0n;
+  return word(await rpc("eth_call", [{ to: token, data: AUTH_STATE + pad(authorizer) + nonce.slice(2).toLowerCase() }, tag])) !== 0n;
 }
 /** The receipt of `hash`, validated against the hash we asked for; null while not mined. */
 export async function fetchReceipt(rpc, hash) {
@@ -137,7 +137,7 @@ export async function waitFinal(rpc, hash, { expect = null, follow = null, sleep
       if (rc && confirmations > 1) {        // 1109 I-8: "Done" only once the block is `confirmations` deep (a reorg could still revert the first inclusion)
         try { const bn = Number(word(await rpc("eth_blockNumber", []))), blk = Number(BigInt(rc.block)); if (!(bn - blk + 1 >= confirmations)) rc = null; } catch (e) { lastErr = e; rc = null; }
       }
-      if (rc) { if (!rc.ok) return { ok: false, hash: rc.hash }; if (expect && !expect(rc)) return { ok: false, hash: rc.hash, unexpected: true }; return { ok: true, hash: rc.hash, receipt: rc }; }
+      if (rc) { if (!rc.ok) return { ok: false, hash: rc.hash, block: rc.block }; if (expect && !expect(rc)) return { ok: false, hash: rc.hash, unexpected: true, block: rc.block }; return { ok: true, hash: rc.hash, receipt: rc }; }      // 1304 L-7: block of the mined receipt
     }
     if (!orig) orig = await tx(first).catch(() => null);
     if (follow && i % 3 === 2 && orig) {

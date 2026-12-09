@@ -318,6 +318,11 @@ try {
   ok("scan B: no history page fetched (IndexedDB cache)", !netB.some(x => /\/pages\/p\d+\.json/.test(x.url)), bUrls.join(","));
   ok("scan B: only manifest + tail (+head, balances from the chain RPC)", netB.some(x => /pages\/manifest\.json/.test(x.url)) && netB.some(x => /\/announcements\?since=1024&/.test(x.url)) && netB.every(x => /manifest\.json|\/announcements\?since=\d+&limit=2000|\/head|\/balances|\/favicon|^[^?]*\/rpc$/.test(x.url)), bUrls.join(","));
   console.log("  scan A transfer", netA.reduce((s, x) => s + x.bytes, 0), "bytes in", netA.length, "requests; scan B", netB.reduce((s, x) => s + x.bytes, 0), "bytes in", netB.length, "requests");
+  // ---- audit 1304 M-1: another receiver's #to= link opened in the SAME tab (only the fragment changes, no reload) replaces the receiver
+  { const before = await Y.eval("document.getElementById('to-meta').value");
+    await Y.eval("location.hash = " + JSON.stringify("#to=" + encodeURIComponent(metaV1)));
+    const got = await until(async () => (await Y.eval("document.getElementById('to-meta').value")) === metaV1, "same-tab #to= link", 5000, 100).then(() => true).catch(() => false);
+    ok("payer: a new #to= link opened in the same tab replaces the receiver in the field (audit 1304 M-1)", got && before === meta, (await Y.eval("document.getElementById('to-meta').value")).slice(0, 40)); }
   // ---- 6. the older v1 link keeps working on the same contract: classic scheme 1, and a note is refused for it before anything is signed
   await Y.goto(SITE + "/stealth/app.html?chain=" + CH + "&to=" + encodeURIComponent(metaV1));
   await Y.type("amount", "2"); await Y.type("memo", "x");

@@ -106,6 +106,14 @@ export function pqSchemeNote(version, chain) {
 }
 /** audit 1302 M-3: the st3 fingerprint is the payer's only defence against a link swapped on the way (docs/pq-seed-v3.md section 4): it is shown under the
  *  "to" field and in the confirmation, always for the link that is actually paid. "" when there is none (st2 / v1 links carry no fingerprint). */
+/** audit 1304 M-1: the receiver's link a page URL carries (#to= first, then the old ?to=), or "". */
+export function urlToOf(search, hash) {
+  return new URLSearchParams(String(hash || "").replace(/^#/, "")).get("to") || new URLSearchParams(String(search || "")).get("to") || "";
+}
+/** audit 1304 L-9: the fingerprint line under the "to" field; on a chain with quantum-private links a link WITHOUT a fingerprint is itself the warning. */
+export function fpLineOf(fp, chain) {
+  return fp ? st3FpText(fp) : chain && chain.pq ? "This link has no fingerprint. If the receiver gave you one, this is not their link: do not pay." : "";
+}
 export function st3FpText(fp) {
   return fp ? "Receiver's link fingerprint: " + fp + ". Compare all 20 characters with the receiver over another channel (a call, a chat you trust) before you pay: a link swapped on the way has another fingerprint." : "";
 }
