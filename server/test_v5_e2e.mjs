@@ -18,8 +18,8 @@ import crypto from "crypto";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const freePort = () => new Promise(r => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-const [APORT, RPORT, R2PORT, IPORT] = [await freePort(), await freePort(), await freePort(), await freePort()];
-const RPC = "http://127.0.0.1:" + APORT, RELAY = "http://127.0.0.1:" + RPORT, RELAY2 = "http://127.0.0.1:" + R2PORT;
+const [APORT, RPORT, R2PORT, IPORT, R3PORT] = [await freePort(), await freePort(), await freePort(), await freePort(), await freePort()];
+const RPC = "http://127.0.0.1:" + APORT, RELAY = "http://127.0.0.1:" + RPORT, RELAY2 = "http://127.0.0.1:" + R2PORT, RELAY3 = "http://127.0.0.1:" + R3PORT;
 const TOKEN = CHAINS.rh.token.address, HOLDER = "0x0000000000000000000000000000000000000001", ANNOUNCER = "0x55649E01B5Df198D18D95b5cc5051630cfD45564";
 const V3 = getAddress(CHAINS.rh.stealthPay);
 const ANVIL0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -86,12 +86,18 @@ try {
   // 2. same payer, same address, another signature: refused before any gas
   const nonce0 = await pub.getTransactionCount({ address: relayerAddr });
   const r2 = await post(RELAY, await sign(AMOUNT / 2n, FEE + 1n), "9.9.9.2");      // another fee -> another payment nonce (a new authorization)
-  ok("same payer again for the same address: refused before gas (usedBy)", r2.status === 400 && /^stealth address already used: this wallet already paid it/.test(r2.error || "") && (await pub.getTransactionCount({ address: relayerAddr })) === nonce0, JSON.stringify(r2));
+  ok("same payer again for the same address: refused before gas (usedBy)", r2.status === 400 && /^stealth address already used: this wallet has already paid this one-time address/.test(r2.error || "") && (await pub.getTransactionCount({ address: relayerAddr })) === nonce0, JSON.stringify(r2));
 
   // 3. a relayer configured with a non-v5 address as STEALTHPAY_V5 pauses payments
   const rk2 = generatePrivateKey(); await rpc("anvil_setBalance", [privateKeyToAccount(rk2).address, toHex(10n ** 18n)]);
   await startRelayer(R2PORT, { STEALTHPAY: V3, STEALTHPAY_V5: v4.address, RELAYER_KEY: rk2, STEALTH_RELAY_STATE: path.join(tmp, "st2.json"), STEALTH_RELAY_LOG: path.join(tmp, "r2.log") });
   const r3 = await post(RELAY2, await sign(AMOUNT / 2n, FEE, privateKeyToAccount(rk2).address, v4.address), "9.9.9.3");
+  // audit 1302 L-3: the v5 address put in the plain STEALTHPAY list (no STEALTHPAY_V5): the relayer finds VERSION() == 5 itself and pauses (it would read used() on v5)
+  const rk3 = generatePrivateKey(); await rpc("anvil_setBalance", [privateKeyToAccount(rk3).address, toHex(10n ** 18n)]);
+  await startRelayer(R3PORT, { STEALTHPAY: SP, RELAYER_KEY: rk3, STEALTH_RELAY_STATE: path.join(tmp, "st3.json"), STEALTH_RELAY_LOG: path.join(tmp, "r3.log") });
+  const s3 = await fetch(RELAY3 + "/relay/stats").then(r => r.json());
+  const r4 = await post(RELAY3, await sign(AMOUNT / 2n, FEE, privateKeyToAccount(rk3).address, SP), "9.9.9.4");
+  ok("1302 L-3 v5 in STEALTHPAY without STEALTHPAY_V5: stats say version null (the page refuses) and the relayer pauses, nothing sent", s3.stealthpay_version == null && r4.status >= 400 && /not configured as STEALTHPAY_V5/.test(r4.error || "") && (await pub.getTransactionCount({ address: privateKeyToAccount(rk3).address })) === 0, JSON.stringify([s3.stealthpay_version, r4]));
   ok("wrong STEALTHPAY_V5 (a v4) -> payments paused, nothing sent", r3.status >= 400 && /not a v5 contract|paused/.test(r3.error || "") && (await pub.getTransactionCount({ address: privateKeyToAccount(rk2).address })) === 0, JSON.stringify(r3));
 
   // 4. indexer with STEALTHPAY_V5: both announcements stored with their own payers

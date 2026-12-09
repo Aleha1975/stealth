@@ -53,12 +53,14 @@ const payAbi = parseAbi([
   "function used(address) view returns (bool)",
   "function usedBy(address stealthAddress, address payer) view returns (bool)",
   "function VERSION() view returns (uint256)",
+  "function TOKEN() view returns (address)",
+  "function ANNOUNCER() view returns (address)",
 ]);
 // STEALTHPAY=<v4>,<v3> (общий env с индексатором): платежи идут только через первый (текущий) контракт; прежние нужны только для замены зависшей tx, подписанной до переключения
 // StealthPay v5 (docs/stealthpay-v5.md): only when configured -- env STEALTHPAY_V5 or chains.json "stealthpay_v5" (empty until deployed). Then it is the
 // pay contract (put first); the STEALTHPAY list stays as the previous contracts (replacements of sends signed before the switch). v5 has no used(address):
 // the freshness read is usedBy(stealth, payer), and only the payer itself can have latched that pair.
-const SP_V5_RAW = String(E.STEALTHPAY_V5 ?? CC.stealthpay_v5 ?? "").trim();
+const SP_V5_RAW = String(String(E.STEALTHPAY_V5 || "").trim() || CC.stealthpay_v5 || "").trim();      // audit 1302 M-5: an EMPTY env value is "not set" (chains.json decides), never "v5 off"
 if (SP_V5_RAW && !/^0x[0-9a-fA-F]{40}$/.test(SP_V5_RAW)) { console.error("STEALTHPAY_V5 / chains.json stealthpay_v5: not a 0x address"); process.exit(1); }
 const SP_V5 = SP_V5_RAW ? getAddress(SP_V5_RAW) : null;
 const SP_LIST0 = (E.STEALTHPAY || "").split(",").map(a => a.trim()).filter(Boolean);
@@ -69,6 +71,7 @@ const SP_ALL = STEALTHPAY ? SP_LIST.map(a => getAddress(a)) : [];
 export const PAY_IS_V5 = !!SP_V5 && STEALTHPAY === SP_V5;
 /** The freshness read for the pay contract: v5 usedBy(stealth, payer), v3/v4 used(stealth). */
 export const freshRead = (stealth, from) => PAY_IS_V5 ? { address: STEALTHPAY, abi: payAbi, functionName: "usedBy", args: [stealth, from] } : { address: STEALTHPAY, abi: payAbi, functionName: "used", args: [stealth] };
+const ANNOUNCER_5564 = "0x55649E01B5Df198D18D95b5cc5051630cfD45564";      // ERC-5564 Announcer (the one the indexer reads)
 let v5Proven = false;      // v5: VERSION() == 5 is read once before the first payment, so a wrong address in the config pauses payments instead of reading usedBy on a v4
 const PAY_FEE_MIN = BigInt(E.STEALTH_RELAY_PAY_FEE_MIN || "0");                                  // минимальная комиссия за газ в платеже
 const PAY_FEE_BPS = Number(E.STEALTH_RELAY_PAY_FEE_BPS || 0);                                      // 0 = off (the fixed fee only); else fee >= this share of the payment, in basis points (rounded up), never below the minimum
@@ -922,7 +925,7 @@ export const localPaymentNonce = (token, stealth, eph, tag, fee, feeTo) => kecca
   [keccak256(toHex("StealthPay.payWithAuthorization")), BigInt(CC.id), STEALTHPAY, token, stealth, keccak256(eph), tag, fee, feeTo]));
 export const STEALTH_USED_MSG = "stealth address already used: it was paid or blocked by someone else; sign again for a new one-time address";   // the web client matches the start of this text
 // v5: usedBy(stealth, from) is set only by an earlier payment of this same wallet to this address (nobody else can set it). Same start, so the web client's match is unchanged.
-export const STEALTH_USED_V5_MSG = "stealth address already used: this wallet already paid it; sign again for a new one-time address";
+export const STEALTH_USED_V5_MSG = "stealth address already used: this wallet has already paid this one-time address (an earlier signature of this payment may have gone through); check your balance before you sign again";      // audit 1302 L-1
 export async function relayPay(b, ip, ctx = {}) {
   if (!STEALTHPAY) throw new Error("payments are not enabled on this chain");
   if (!b || !b.auth || !isAddress(b.token || "") || !isAddress(b.stealth || "") || !isAddress(b.auth.from || "") || !isAddress(b.feeRecipient || "")) throw new Error("bad request");
@@ -975,10 +978,18 @@ export async function relayPay(b, ip, ctx = {}) {
   try {
     // независимые чтения -- одним залпом (раньше ~6 последовательных RPC на заявку); проверки применяются в прежнем порядке
     // audit 1102 M-1: ONE cheap read first -- a self-signed junk request from an empty wallet costs one RPC instead of five
-    if (PAY_IS_V5 && !v5Proven) { let v = null; try { v = await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; }      // a revert (no VERSION()) = not v5
-      if (v !== 5n) throw new Refusal("payments are paused: the configured StealthPay v5 address is not a v5 contract", { honest: true, net: true }); v5Proven = true; }
+    const versionOf = async () => { try { return await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; return null; } };      // a revert (no VERSION()) = not v5
+    if (PAY_IS_V5 && !v5Proven) {
+      if ((await versionOf()) !== 5n) throw new Refusal("payments are paused: the configured StealthPay v5 address is not a v5 contract", { honest: true, net: true });
+      // audit 1302 L-4: VERSION() proves the interface, not the deployment: its token and announcer must be this chain's (another announcer = payments nobody finds)
+      const [tk, an] = await Promise.all([pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "TOKEN" }), pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "ANNOUNCER" })]);
+      if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) throw new Refusal("payments are paused: the configured StealthPay v5 has another token or announcer than this chain's", { honest: true, net: true });
+      v5Proven = true; }
     const bal = await pub.readContract({ address: TOKEN, abi, functionName: "balanceOf", args: [from] });
     if (bal < amount) throw new Refusal("the wallet holds less than the amount", { honest: true });
+    if (!PAY_IS_V5 && !v5Proven) {      // audit 1302 L-3, other direction: a v5 put in the plain STEALTHPAY list would be read with used(), which v5 lacks. Once, after the cheap balance read (1102 M-1)
+      if ((await versionOf()) === 5n) throw new Refusal("payments are paused: the pay contract is a StealthPay v5 but is not configured as STEALTHPAY_V5", { honest: true, net: true });
+      v5Proven = true; }
     const [onchain, code, bw, spent] = await Promise.all([
       pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "paymentNonce", args: [token, stealth, eph, tag, fee, feeTo] }),
       pub.getCode({ address: stealth }),
