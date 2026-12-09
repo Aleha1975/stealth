@@ -162,3 +162,18 @@ h2.left{text-align:left;margin:0}
 .qfine{max-width:640px;margin-left:auto;margin-right:auto;line-height:1.6}.qfine a{color:var(--ink-soft);text-decoration:underline;text-underline-offset:3px}
 .qtag{display:inline-block;font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--pos);border:1px solid rgba(111,224,168,.45);border-radius:999px;padding:1px 8px;margin-right:6px;vertical-align:1px}
 @media (max-width:760px){.qcard{padding:20px 14px}.qcmp{font-size:13.5px}.qcmp th,.qcmp td{padding:10px 6px}}
+/* ---- coverage tiles */
+section.covers{padding:84px 0 0}
+.areas{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.area{position:relative;border:1px solid var(--line);border-radius:18px;padding:20px 18px 18px;background:var(--glass);min-width:0;display:flex;flex-direction:column}
+.area svg{width:22px;height:22px;fill:none;stroke:#fff;stroke-width:1.3;stroke-linejoin:round;stroke-linecap:round;margin-bottom:14px;opacity:.9}
+.area b{font-weight:400;font-size:16.5px;letter-spacing:-.01em;margin-bottom:4px;overflow-wrap:anywhere}
+.area span{font-size:13.5px;color:var(--ink-soft);margin-bottom:12px;overflow-wrap:anywhere}
+.area .chip{margin-top:auto;align-self:flex-start;font-style:normal;font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;border:1px solid var(--line-strong);border-radius:999px;padding:1px 8px;color:var(--ink-faint);white-space:nowrap}
+.area .chip.live{color:var(--pos);border-color:rgba(111,224,168,.45)}
+.area .chip.base{color:var(--pos);border-color:rgba(111,224,168,.45);border-style:dashed}
+.area .chip.now{color:#fff;border-color:rgba(255,255,255,.4)}
+.area.q{border-color:rgba(111,224,168,.45);background:radial-gradient(ellipse 90% 70% at 50% 0%,rgba(111,224,168,.1),rgba(111,224,168,.02) 70%)}
+.area.q svg{stroke:var(--pos)}
+.covers .fine a{color:var(--ink-soft);text-decoration:underline;text-underline-offset:3px}
+@media (max-width:760px){.areas{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.area{padding:16px 14px 14px}section.covers{padding:64px 0 0}}
