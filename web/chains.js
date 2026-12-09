@@ -74,10 +74,31 @@ export function pqPayNote(version, chain) {
   if (version === 1 && chain && chain.pq) return "Tip: this was an older link; a new link from the receiver makes payments quantum-private.";
   return "";
 }
+/** docs/pq-seed-v3.md section 6: an st3 link is paid only with the PQ scheme; on a pq: false chain it is refused before any signature. "" = payable. */
+export function st3Refusal(version, chain) {
+  return version === 3 && !(chain && chain.pq) ? "This link needs quantum-private payments, which are not enabled on " + ((chain && chain.name) || "this chain") + " yet. Nothing was signed." : "";
+}
+/** docs/pq-seed-v3.md section 7 (mode 3a, privacy phrase, no local copy). Only for chains with pq: true. Never "fully quantum secure". */
+export function st3ReceiveText(chain) {
+  if (!(chain && chain.pq)) return null;
+  return { label: "meta-address · quantum-private (st3)",
+    note: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your list) can't be linked to you by someone who starts from your link, the chain or your wallet's public key, even with a future quantum computer, as long as your privacy phrase stays secret. Payments to your older links are not covered. Funds stay under ordinary ECDSA keys.",
+    older: "Payments to your older link can be seen by someone who breaks your wallet's key.",
+    lose: "If you lose this phrase, payments to this link cannot be found or spent by anyone, including you. There is no recovery." };
+}
+/** docs/pq-seed-v3.md section 6 / audit 1296 L-13, 1298 L-16: the label of a found payment by the key set that matched it. kset: "st3" | "st2" | "legacy". */
+export function pqRowLabel(kset, pq, oldTag) {
+  if (!pq) return kset === "st3" ? "classic" : "";
+  const base = kset === "st3" ? "quantum-private" : "quantum-private (older link: limited protection)";
+  return oldTag ? base + " · old view tag: limited" : base;
+}
 /** audit 1296 L-8: the scheme a link of `version` will be paid with on `chain`, shown BEFORE the signature (under the "to" field, in the
  *  confirmation text and in the hint at the wallet prompt), not only after payment. */
 export function pqSchemeNote(version, chain) {
   const name = (chain && chain.name) || "this chain";
+  if (version === 3 && chain && chain.pq) return "Quantum-private payment (hybrid scheme, st3 link): it protects who got paid, against someone who starts from the link, the chain or the receiver's wallet key, as long as the receiver's privacy phrase stays secret; the funds stay under ordinary ECDSA keys.";
+  if (version === 3) return "This link needs quantum-private payments, which are not enabled on " + name + " yet. Nothing can be sent to it here.";
+  if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme, older st2 link: limited protection, someone who later breaks the receiver's wallet key can find it): it protects who got paid against someone who starts from the link and the chain; the funds stay under ordinary ECDSA keys.";
   if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme): it protects who got paid against someone who starts from the link and the chain; the funds stay under ordinary ECDSA keys.";
   if (version === 2) return "Classic scheme: quantum-private payments are not enabled on " + name + " yet.";
   if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
@@ -96,9 +117,9 @@ export function unknownChainOfMeta(s) {
   const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
   return m && !chainByKey(m[1]) ? m[1] : null;
 }
-/** Chain a meta-address was made for (st:<key>:0x... or st2:<key>:...), or null if it has no prefix / unknown prefix. */
+/** Chain a meta-address was made for (st:<key>:0x..., st2:<key>:... or st3:<key>:...), or null if it has no prefix / unknown prefix. */
 export function chainOfMeta(s) {
-  const m = String(s).trim().match(/^st2?:([a-z0-9]+):/);
+  const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
   return m ? chainByKey(m[1]) : null;
 }
 export function pickChain(search = (typeof location !== "undefined" ? location.search : "")) {

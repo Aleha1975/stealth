@@ -1,7 +1,24 @@
 # Design note: independent ML-KEM seed and link version st3
 
-Status: design only. Nothing here is implemented or deployed. Answers audit 1295 H-1 (options a + b) and L-8 (link
+Status: partly implemented (branch v5-st3), not deployed. Answers audit 1295 H-1 (options a + b) and L-8 (link
 checksum); revised for audit 1296 M-1 (view tag), M-3 (local copy), L-10 to L-13, I-2 and I-3.
+
+Implemented (`web/stealth-pq.js`, `web/app.js`, `web/app.html`, `web/chains.js`; vectors from `server/pq_ref.py` in
+`web/pq_vectors.json` with `"kind": "st3"`; tests in `server/test_pq.mjs` section 9):
+- section 3 key material (d, z bound to the account; spend3/view3 from m and the canonical rs);
+- mode 3a with the 24-word privacy phrase as the backup (own checksum byte, full re-entry before the link is shown);
+- local copy option 3 only: nothing secret is stored; the phrase is asked in each session; only the public
+  fingerprints of links created in this browser are kept (localStorage), to compare on restore;
+- section 5 link format and every parsing rule (strict base64url, known chain, version and length, checksum, curve
+  points, FIPS 203 ek check), 80-bit fingerprint;
+- section 6 migration: Restore / Create, several st3 sets per session (restoring adds), the st2/v1 links in an
+  "older links" box with the one-line warning, scan with every set, row labels by matching set (st3 / st2 older link /
+  classic) and old-tag rows labelled; payer accepts st2 and st3, refuses st3 on `pq: false` chains before signing;
+- section 7 wording for mode 3a (without the backup-file and browser-unlock clauses, which are not built).
+
+Not implemented yet: the encrypted backup file and the passphrase or WebAuthn PRF local copy (both need Argon2id /
+WebAuthn PRF, not vendored), mode 3b (signature plus passphrase), the 10-word passphrase list and check word, and the
+Argon2id / backup-file / local-copy tests of section 8.
 
 ## 1. Problem (audit 1295 H-1)
 

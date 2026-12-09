@@ -1,8 +1,8 @@
 import { keysFromSignature, keyRequestTypedData, metaAddress, deriveForPayment, checkAnnouncement, decodeMetadata, hex, unhex, keccak, signDigest, randomBytes32 } from "./stealth-crypto.js";
-import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID } from "./stealth-pq.js";
+import { pqKeysFromSignature, metaAddressV2, parseAnyMeta, deriveForPaymentPQ, checkAny, abiBytesTail, PQ_SCHEME_ID, canonicalRS, st3KeysFrom, metaAddressV3, phraseFromSecret, secretFromPhrase, newSt3Secret, parseMetaV3 } from "./stealth-pq.js";
 import { postRelay } from "./relay-post.js";
 import { paymentNonce, receiveTypedData, splitSig, payAmounts as calcAmounts, feeWithinCap, payFeeFor, freshCall, isUsedAnswer, isNotFresh } from "./pay-auth.js";
-import { CHAINS, pickChain, chainOfMeta, payContractOf, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta } from "./chains.js";
+import { CHAINS, pickChain, chainOfMeta, payContractOf, addChainParams, appFeesOf, feeLine, assetOf, assetKey, fmtUnits, pqReceiveText, pqPayNote, pqSchemeNote, unknownChainOfMeta, st3Refusal, st3ReceiveText, pqRowLabel } from "./chains.js";
 import * as ETH from "./eth-send.js";
 import * as PW from "./private-withdraw.js";
 import { hopCard, hopView, statusLine } from "./hop-card.js";
@@ -24,7 +24,7 @@ document.querySelectorAll(".tok-sym").forEach(e => e.textContent = SYM);
 { const o = document.querySelectorAll("#token option"); if (o[0]) { o[0].value = "TOKEN"; o[0].textContent = SYM; } if (o[1]) { if (ETHOK) { o[1].value = "NATIVE"; o[1].textContent = NAT; } else o[1].remove(); } }      // ETH as a second pay token: Robinhood Chain only, Base stays USDC only
 document.querySelectorAll(".wd-sym").forEach(e => e.textContent = SYM);
 document.title = "Loophole · " + C.name;
-$("to-meta").placeholder = "st2:" + C.key + ":… or a pay link";
+$("to-meta").placeholder = (C.pq ? "st3:" + C.key + ":…, st2:" : "st2:") + C.key + ":… or a pay link";
 { const t = pqReceiveText(C); $("meta-lbl").textContent = t.label; $("meta-pq-note").textContent = t.note; $("meta-v1-note").textContent = t.v1note; }      // audit 1295 M-2: "quantum-private" only where this chain pays v2 links with the PQ scheme
 const say = (id, msg, cls) => { const e = $(id); e.textContent = msg; e.className = "hint" + (cls ? " " + cls : ""); };
 const isAddr = a => /^0x[0-9a-fA-F]{40}$/.test(a || ""), isHash = h => /^0x[0-9a-fA-F]{64}$/.test(h || "");
@@ -34,7 +34,9 @@ let acct = null, keys = null, found = [];
 const once = fn => { let on = false; return async (...a) => { if (on) return; on = true; try { return await fn(...a); } finally { on = false; } }; };
 const ethDust = f => f.eth === undefined || f.eth === null ? false : f.eth <= (ethFeeNow ?? 0n);      // an ETH balance that cannot pay for its own transfer
 const isEmpty = f => f.usdc === 0n && (!ETHOK || ethDust(f));      // nothing left to withdraw from this payment (what a private transfer that has left the address leaves behind)
-const hitOf = f => checkAny(f.legacy && keys && keys.legacy ? keys.legacy : keys, f.eph, null, checkAnnouncement);      // scheme by key length: 33 bytes = scheme 1, the pq/v1 blob = quantum-private
+/** The key set a found row belongs to: the legacy (high-s) keys, one of the st3 sets (f.ks = "st3:<i>", docs/pq-seed-v3.md section 6) or the st2/v1 keys. */
+const keysOfRow = f => !keys ? null : f.legacy && keys.legacy ? keys.legacy : f.ks && f.ks.startsWith("st3:") ? (keys.st3 || [])[Number(f.ks.slice(4))] || null : keys;
+const hitOf = f => checkAny(keysOfRow(f), f.eph, null, checkAnnouncement);      // scheme by key length: 33 bytes = scheme 1, the pq/v1 blob = quantum-private
 const sel = sig => hex(keccak(new TextEncoder().encode(sig)).slice(0, 4));
 const pad = v => (typeof v === "bigint" ? v.toString(16) : String(v).replace(/^0x/, "")).padStart(64, "0");
 const padAddr = a => a.toLowerCase().replace(/^0x/, "").padStart(64, "0");
@@ -127,11 +129,13 @@ $("btn-keys").addEventListener("click", once(async () => {
       if (k1.legacy && metaAddress(k1.legacy, C.key) === prev) legacyOnly = true;
       else throw new Error("Refused: these keys differ from the ones this account derived before on this device (stored meta-address " + prev.slice(0, 18) + "…). Nothing was activated and the stored value was kept. Payments sent to the old link are reachable only with the old keys: check that you picked the same wallet account. To start over on purpose, clear this site's data in the browser.");
     }
+    k1.rs = canonicalRS(sig); k1.st3 = [];      // st3 (docs/pq-seed-v3.md): the key-request r||s is one input of the st3 keys; the st3 sets are added by Create / Restore, in memory only
     keys = k1;
     if (!prev) try { localStorage.setItem("stealth.meta." + acct, meta); } catch {}
     $("meta").textContent = meta2; $("paylink").textContent = location.origin + location.pathname.replace(/[^/]*$/, "") + "app.html?" + (C.key === pickChain("").key ? "" : "chain=" + C.key + "&") + "to=" + meta2;
     if ($("meta-v1")) $("meta-v1").textContent = meta;
-    $("recv-out").hidden = false; linkCopied = false; nextStep();
+    if ($("meta-v2")) $("meta-v2").textContent = meta2;
+    $("recv-out").hidden = false; linkCopied = false; nextStep(); st3Reset();
     if (legacyOnly) say("recv-hint", "Your wallet's signatures are non-canonical (high-s). Older payments made to your previous link are found with the legacy keys (scan and withdraw only); do not share the new link until you have moved those funds. WARNING: the key signature is the master key; sign it only on " + location.host + ".", "warn");
     else say("recv-hint", "Keys derived in this browser. They are not stored anywhere. Remember: the key signature is the master key; sign it only on " + location.host + ".", "ok");
     $("scan-note").textContent = "Ready to scan " + C.name + " for payments to your keys.";
@@ -140,6 +144,74 @@ $("btn-keys").addEventListener("click", once(async () => {
 $("copy-link").addEventListener("click", () => navigator.clipboard.writeText($("paylink").textContent).then(() => { linkCopied = true; nextStep(); say("recv-hint", "Link copied.", "ok"); }));
 nextStep();
 $("copy-meta").addEventListener("click", () => navigator.clipboard.writeText($("meta").textContent).then(() => say("recv-hint", "Meta-address copied.", "ok")));
+
+// ---- st3 (docs/pq-seed-v3.md, mode 3a): an ML-KEM key from a random 32-byte secret m, backed up as a 24-word privacy phrase. No local copy (section 3a option 3):
+// m and the phrase are never written to storage; the phrase is asked again in every session. Only the public fingerprints of links created here are kept, to compare on restore.
+const keySets = K => [[K, false, "st2"], ...(K.legacy ? [[K.legacy, true, "legacy"]] : []), ...(K.st3 || []).map((s, i) => [s, false, "st3:" + i])];
+const st3Words = (() => { let p = null; return () => p || (p = import("./zec-hop.js").then(m => m.loadWords()).catch(e => { p = null; throw e; })); })();      // pinned SHA-256 (vendor/SHA256SUMS)
+const st3FpKey = () => "stealth.st3fp." + C.key + "." + acct;
+const st3FpsSeen = () => { try { const a = JSON.parse(localStorage.getItem(st3FpKey()) || "[]"); return Array.isArray(a) ? a.filter(x => typeof x === "string") : []; } catch { return []; } };
+const st3FpRemember = fp => { try { const a = st3FpsSeen(); if (!a.includes(fp)) localStorage.setItem(st3FpKey(), JSON.stringify([...a, fp].slice(-20))); } catch {} };
+let st3Pending = null;      // the secret of a link being created, until the phrase has been typed back in full
+function st3Reset() {
+  st3Pending = null; const box = $("st3-box"); if (!box) return;
+  const t = st3ReceiveText(C); box.hidden = !t; if (!t) return;
+  $("st3-lose").textContent = t.lose; $("st3-create").hidden = true; $("st3-restore-box").hidden = true; $("st3-phrase").textContent = ""; $("st3-confirm").value = ""; $("st3-phrase-in").value = "";
+  st3Show();
+}
+/** Shows the newest active st3 link as THE link (meta + pay link), the st2 link moves to "older links". */
+function st3Show() {
+  const sets = (keys && keys.st3) || [], t = st3ReceiveText(C); if (!t) return;
+  $("st3-active").textContent = sets.length ? sets.length + " quantum-private link" + (sets.length > 1 ? "s" : "") + " active in this session: " + sets.map(s => s.fp).join(", ") + ". Scan finds payments to all of them and to your older links." : "No quantum-private (st3) link active in this session.";
+  if (!sets.length) return;
+  const s = sets[sets.length - 1], link = metaAddressV3(s, C.key);
+  $("meta").textContent = link; $("paylink").textContent = location.origin + location.pathname.replace(/[^/]*$/, "") + "app.html?" + (C.key === pickChain("").key ? "" : "chain=" + C.key + "&") + "to=" + link;
+  $("meta-lbl").textContent = t.label; $("meta-pq-note").textContent = t.note + " Fingerprint: " + s.fp + " (compare it with the payer over another channel).";
+  if ($("meta-older-note")) $("meta-older-note").textContent = t.older;
+}
+function st3Add(m, how) {
+  if (!keys || !keys.rs) throw new Error("Derive your keys first.");
+  const s = st3KeysFrom(m, keys.rs, acct);
+  if (keys.st3.some(x => x.fp === s.fp)) return { s, dup: true };
+  keys.st3.push(s); if (how === "create") st3FpRemember(s.fp);
+  st3Show(); linkCopied = false; nextStep(); return { s, dup: false };
+}
+const st3Same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const fpNorm = x => String(x || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+if ($("st3-box")) {
+  $("st3-new").addEventListener("click", once(async () => {
+    try {
+      if (!keys) throw new Error("Derive your keys first.");
+      const W = await st3Words(); st3Pending = newSt3Secret();
+      $("st3-phrase").textContent = phraseFromSecret(st3Pending, W); $("st3-confirm").value = ""; $("st3-create").hidden = false; $("st3-restore-box").hidden = true;
+      say("recv-hint", "Write the 24 words down, in order, on paper. Then type them all below. A new link does not find payments to a link you made before.", "warn");
+    } catch (e) { say("recv-hint", e.message || String(e), "bad"); }
+  }));
+  $("st3-confirm-btn").addEventListener("click", once(async () => {
+    try {
+      if (!st3Pending) throw new Error("Press \"Create a new one\" first.");
+      const W = await st3Words(), got = secretFromPhrase($("st3-confirm").value, W);
+      if (!st3Same([...got], [...st3Pending])) throw new Error("That is not the phrase shown above. Check every word and its order.");
+      st3Add(st3Pending, "create"); st3Pending = null; $("st3-phrase").textContent = ""; $("st3-confirm").value = ""; $("st3-create").hidden = true;
+      say("recv-hint", "Your quantum-private link is ready. Keep the phrase safe: this browser keeps no copy, so you will enter it again next time.", "ok");
+    } catch (e) { say("recv-hint", e.message || String(e), "bad"); }
+  }));
+  $("st3-restore").addEventListener("click", () => { $("st3-restore-box").hidden = false; $("st3-create").hidden = true; st3Pending = null; $("st3-phrase").textContent = ""; });
+  $("st3-restore-btn").addEventListener("click", once(async () => {
+    try {
+      if (!keys) throw new Error("Derive your keys first.");
+      const W = await st3Words(), m = secretFromPhrase($("st3-phrase-in").value, W), s = st3KeysFrom(m, keys.rs, acct);
+      const cmp = $("st3-cmp").value.trim();
+      if (cmp) {      // section 6: compare with the user's own link or fingerprint, instead of showing an empty scan
+        let want; try { want = fpNorm(/^st3:/.test(cmp) || /[?&]to=st3:/.test(cmp) ? parseMetaV3(/^st3:/.test(cmp) ? cmp : new URL(cmp).searchParams.get("to")).fp : cmp); } catch (e) { throw new Error("The link you gave to compare with is not valid: " + (e.message || e)); }
+        if (want.length < 8 || !fpNorm(s.fp).startsWith(want.slice(0, 20))) throw new Error("This phrase gives a different link (fingerprint " + s.fp + "). Nothing was added. Check the words, and that the same wallet account is connected.");
+      }
+      const r = st3Add(m, "restore"); $("st3-phrase-in").value = ""; $("st3-restore-box").hidden = true;
+      const seen = st3FpsSeen(), note = !cmp && seen.length && !seen.includes(s.fp) ? " This browser did not create this link: check that its fingerprint " + s.fp + " is the one you shared." : "";
+      say("recv-hint", (r.dup ? "This link is already active." : "Restored the quantum-private link " + s.fp + ".") + note + (found.length ? " Scan again to find payments to it." : ""), note ? "warn" : "ok");
+    } catch (e) { say("recv-hint", e.message || String(e), "bad"); }
+  }));
+}
 
 // ---- history page cache (IndexedDB, key chain|page|manifest.version). Works without storage: every call is wrapped.
 function idb() {
@@ -186,24 +258,24 @@ async function scan() {
   const head = await api("/head").catch(() => ({}));      // audit 1298 L-12: /head only feeds the lag hint; a busy /head must not stop the scan
   if (head.lag != null && head.lag > 50) say("pay-hint", "Index is " + head.lag + " blocks behind the chain; very recent payments may not show yet.", "warn");
   else say("pay-hint", "Reading announcements on " + C.name + "…");
-  const K = keys, A = acct; let mine = [], byStealth = new Map(), n = 0;                      // 1101 I-2: this run works on its own list and its own keys; a changed account discards it
+  const K = keys, A = acct, N3 = (K.st3 || []).length; let mine = [], byStealth = new Map(), n = 0;                      // 1101 I-2: this run works on its own list and its own keys; a changed account discards it
   const check = (id, block, tx, stealth, eph, meta, payer, v) => {
     n++;
     if (!eph || !isHash(tx) || !isAddr(stealth)) return;
     const md = decodeMetadata(meta) || {};
-    for (const [k, legacy] of K.legacy ? [[K, false], [K.legacy, true]] : [[K, false]]) {       // 1098 L-1: legacy (raw high-s) keys are scanned too
+    for (const [k, legacy, ks] of keySets(K)) {       // 1098 L-1: legacy (raw high-s) keys are scanned too; st3: every st3 set as well (section 6), one decapsulation per set per PQ row
       const hit = checkAny(k, eph, md.viewTag, checkAnnouncement);   // scheme by key length (33 bytes: scheme 1; pq/v1 blob: ECDH + ML-KEM); view-tag filter before the address check
       if (!hit || hit.stealth.toLowerCase() !== stealth.toLowerCase()) continue;
       // 1159 M-1: v = the indexer saw our StealthPay announce it and parsed the receipt (history page field 8 / API "verified"); anything else (an old page, a forged Announcer call) stays unverified. One row per stealth address: a verified one wins
       const rec = { stealth: hit.stealth, tx, block: Number(block) || 0, token: md.token, amount: md.amount, payer: isAddr(payer) ? payer : null, eph, legacy, v: v === 1 || v === true, acct: A,
-        pq: eph.length > 68, memo: hit.memo ?? null, memoError: !!hit.memoError };
+        pq: eph.length > 68, memo: hit.memo ?? null, memoError: !!hit.memoError, ks, oldTag: !!hit.oldTag };
       foldRow(mine, byStealth, rec);      // b0 = earliest block of any announcement of this address (history pages, tail, unverified too)
       return;
     }
   };
   let since = 0;
   const cur = scanCursor; scanCursor = null;
-  const resume = cur && cur.K === K && cur.A === A && cur.chain === C.key && Date.now() - cur.at < 15 * 60000 ? cur : null;      // 1296 M-4: continue a scan the busy index stopped
+  const resume = cur && cur.K === K && cur.N3 === N3 && cur.A === A && cur.chain === C.key && Date.now() - cur.at < 15 * 60000 ? cur : null;      // 1296 M-4: continue a scan the busy index stopped
   let skipTo = 0;      // 1299 M-1: a resumed scan restarts at the page boundary below its cursor (a canonical, shared key) and skips rows it already checked
   if (resume) { mine = resume.mine; byStealth = resume.byStealth; n = resume.n; skipTo = resume.since; since = resume.since - (resume.since % 1024); say("pay-hint", "Continuing the last scan from announcement " + skipTo + " (" + n + " already checked)…"); }
   // 1) immutable history pages (static files, cached forever locally); 2) only the tail from the indexer. Old indexers (no manifest) -> paged API.
@@ -223,7 +295,7 @@ async function scan() {
     try { d = await apiRetry("/announcements?since=" + since + "&limit=2000"); }
     catch (e) {
       if (!retryable(e)) throw e;
-      scanCursor = { K, A, chain: C.key, since: Math.max(since, skipTo), mine, byStealth, n, at: Date.now() };      // 1299 M-1: never behind rows already checked      // 1296 M-4: keep what was checked; the next Scan resumes from the last next
+      scanCursor = { K, N3, A, chain: C.key, since: Math.max(since, skipTo), mine, byStealth, n, at: Date.now() };      // 1299 M-1: never behind rows already checked      // 1296 M-4: keep what was checked; the next Scan resumes from the last next
       throw new Error("The index is busy right now. " + n + " announcements were checked; press Scan again to continue from there.");
     }
     const bad = annAnswerProblem(d, since, C.key); if (bad) throw new Error(bad);      // 1159 I-3: checked BEFORE iterating; 1296 I-4/L-6: next must grow, chain must match
@@ -518,7 +590,7 @@ function render() {
       row.appendChild(el("div", "note", "This one-time address got " + (f.also.length + 1) + " payments. Also: " + f.also.map(a => amt(a) + (a.memo != null ? " (note: " + a.memo + ")" : "")).join("; ") + ". Someone who saw the address can add a payment of their own; the balance below is what the address holds."));
     }
     const hp = activeHop(f);
-    const small = el("small", null, (f.pq ? "quantum-private · " : "") + "block " + f.block + " · " + (hp ? fmtAs(assetKey(hp.st), BigInt(hp.st.amount)) + " " + symAs(assetKey(hp.st)) + " · in private transfer" : (f.usdc === undefined ? "reading balance…" : f.usdc === null ? "balance not read (scan again)" : ethFirst ? "now holds " + fmtEth(f.eth || 0n) + " " + NAT + (f.usdc ? " + " + fmtTok(f.usdc) + " " + SYM : "") : "now holds " + fmtTok(f.usdc) + " " + SYM) + (!ethFirst && f.eth ? " + " + fmtEth(f.eth) + " " + NAT : "")) + " · ");
+    const small = el("small", null, (pqRowLabel(f.ks && f.ks.startsWith("st3:") ? "st3" : "st2", f.pq, f.oldTag) ? pqRowLabel(f.ks && f.ks.startsWith("st3:") ? "st3" : "st2", f.pq, f.oldTag) + " · " : "") + "block " + f.block + " · " + (hp ? fmtAs(assetKey(hp.st), BigInt(hp.st.amount)) + " " + symAs(assetKey(hp.st)) + " · in private transfer" : (f.usdc === undefined ? "reading balance…" : f.usdc === null ? "balance not read (scan again)" : ethFirst ? "now holds " + fmtEth(f.eth || 0n) + " " + NAT + (f.usdc ? " + " + fmtTok(f.usdc) + " " + SYM : "") : "now holds " + fmtTok(f.usdc) + " " + SYM) + (!ethFirst && f.eth ? " + " + fmtEth(f.eth) + " " + NAT : "")) + " · ");
     const a = el("a", null, "tx"); a.href = C.explorer + "/tx/" + f.tx; a.target = "_blank"; a.rel = "noopener noreferrer"; small.appendChild(a); row.appendChild(small);
     const kk = f.stealth.toLowerCase();
     if (!hp && isEmpty(f) && lostNone.has(kk) && !lost.has(kk) && (self.crossOriginIsolated || lostNone.get(kk).capped)) { const nr = lostNone.get(kk), d = el("div"), ln = el("div", "note", scanText(nr)), bar = el("div", "row"); d.style.marginTop = "8px"; d.appendChild(ln); d.appendChild(bar);      // 1136 F-2: an empty result says what it looked at
@@ -783,7 +855,7 @@ async function showResume() {
     const k = f.stealth.toLowerCase(); if ((hops.get(k) || {}).running) continue;
     const r = await HM.findHop(store, f.stealth, C.key); if (!r || r.rec.st.hidden || ["DONE", "FAILED_IN"].includes(r.rec.st.step)) continue;
     if (f.legacy) continue;                                         // legacy keys: scan and plain withdraw only
-    const hit = checkAny(keys, f.eph, null, checkAnnouncement); if (!hit || hit.stealth.toLowerCase() !== k) continue;
+    const hit = checkAny(keysOfRow(f), f.eph, null, checkAnnouncement); if (!hit || hit.stealth.toLowerCase() !== k) continue;
     const sv = await staleV1(HM, r, hit);
     if (sv.hide) { await underHopLock(f.stealth, async () => { const cur = await HM.findHop(store, f.stealth, C.key); if (cur) { cur.rec.st = { ...cur.rec.st, hidden: true }; await store.put(cur.key, cur.rec); } }); continue; }
     hops.set(k, { f, hit, running: false, msg: sv.obs ? "The server says there is no ZEC here; rechecking (" + sv.obs.count + "/3)" : "", st: r.rec.st });
@@ -1032,8 +1104,9 @@ async function doPay(own) {
     if (uk) throw new Error("This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.");      // audit 1296 L-9: never paid on this page's own chain instead
     const mc = chainOfMeta(metaIn);
     if (mc && mc.key !== C.key) throw new Error("This meta-address is for " + mc.name + ". Open this page with ?chain=" + mc.key + " to pay it.");
-    const m = parseAnyMeta(metaIn), memo = $("memo") ? $("memo").value.trim() : "";
-    const pq = m.version === 2 && !!C.pq;                         // v2 link on a chain with StealthPay v4: hybrid ECDH + ML-KEM (quantum-private); otherwise scheme 1 with the same spend/view keys
+    const m = parseAnyMeta(metaIn), memo = $("memo") ? $("memo").value.trim() : "";      // st3: strict parser, a damaged link (checksum) is refused here with its own message
+    const r3 = st3Refusal(m.version, C); if (r3) throw new Error(r3);      // docs/pq-seed-v3.md section 6: an st3 link is never paid with scheme 1
+    const pq = (m.version === 2 || m.version === 3) && !!C.pq;                         // v2 link on a chain with StealthPay v4: hybrid ECDH + ML-KEM (quantum-private); otherwise scheme 1 with the same spend/view keys
     if (memo && !pq) throw new Error(m.version === 2 ? "Encrypted notes need quantum-private payments, which are not enabled on " + C.name + " yet. Clear the note to pay." : "This is an older (v1) link: it cannot carry an encrypted note. Clear the note, or ask the receiver for a new link.");
     await ensureChain();
     if (pq) await requirePqContract();      // audit 1296 I-7: the hand-kept pq flag is checked against the contract once per session
@@ -1086,7 +1159,7 @@ function showScheme() {
   if (s) { const uk = unknownChainOfMeta(s), mc = chainOfMeta(s);
     if (uk) t = "This link is for a chain this page does not know (" + uk + "). Reload the page, or ask the receiver for a new link.";
     else if (mc && mc.key !== C.key) t = "This link is for " + mc.name + ".";
-    else { try { t = pqSchemeNote(parseAnyMeta(s).version, C); } catch { t = ""; } } }
+    else { try { t = pqSchemeNote(parseAnyMeta(s).version, C); } catch (e) { t = /^st3:/.test(s) ? (e && e.message) || "not a valid link" : ""; } } }      // st3: a damaged link says so before any signature
   $("to-scheme").textContent = t;
 }
 $("to-meta").addEventListener("input", showScheme); showScheme();
