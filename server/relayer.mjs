@@ -1054,7 +1054,7 @@ async function probePay() {
     const [tk, an] = await Promise.all([pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "TOKEN" }), pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "ANNOUNCER" })]);
     if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) { pausePay(MSG_V5_IDENT); return; }
   } else if (v === 5n) { pausePay(MSG_V5_UNCONF); return; }
-  v5Proven = true;
+  // a match does not set v5Proven: the first payment still reads the identity itself (same RPC pattern per request as before)
 }
 export const stats = () => { roll(); return { chain: CHAIN, relayer: account.address, gas_spent_today_eth: formatEther(st.gas), gas_budget_eth: formatEther(GAS_BUDGET_WEI_PER_DAY), fee_min: FEE_MIN.toString(), pay_enabled: !!STEALTHPAY && !payPaused, pay_paused: payPaused, stealthpay: STEALTHPAY, stealthpay_version: PAY_IS_V5 ? 5 : null, pay_fee: PAY_FEE.toString(), pay_fee_min: PAY_FEE_MIN.toString(), pay_fee_bps: PAY_FEE_BPS, sends: tmStats.n, avg_lock_wait_ms: tmStats.n ? Math.round(tmStats.wait / tmStats.n) : 0, max_lock_wait_ms: tmStats.maxWait, avg_send_ms: tmStats.n ? Math.round(tmStats.send / tmStats.n) : 0 }; };
 
