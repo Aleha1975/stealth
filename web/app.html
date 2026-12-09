@@ -35,11 +35,30 @@
         <button class="btn" id="btn-keys">Derive my keys</button>
         <p class="note" id="keys-hint">Sign once to create your private keys. No payment, no gas.</p>
         <div id="recv-out" hidden>
+          <div class="box" id="st3-box" hidden>
+            <div class="lbl">quantum-private link (st3) · privacy phrase</div>
+            <p class="note">This link uses a privacy phrase that does not come from your wallet, so someone who later breaks your wallet's key cannot find its payments. Nothing on the chain, in the link or on a server records that you have one: restore yours, or create a new one. A new one does not find payments to a link you made before.</p>
+            <div class="row"><button class="btn" id="st3-restore" type="button">Restore my quantum-private link</button><button class="btn ghost" id="st3-new" type="button">Create a new one</button></div>
+            <div id="st3-create" hidden>
+              <p class="note"><b id="st3-lose"></b></p>
+              <div class="lbl">Loophole privacy phrase (not a wallet seed) · write it down in order</div>
+              <div class="mono" id="st3-phrase"></div>
+              <label for="st3-confirm">type the full phrase again (all 24 words) before the link is shown</label><textarea id="st3-confirm" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+              <div class="row"><button class="btn" id="st3-confirm-btn" type="button">I wrote it down: show my link</button></div>
+            </div>
+            <div id="st3-restore-box" hidden>
+              <label for="st3-phrase-in">your 24-word privacy phrase</label><textarea id="st3-phrase-in" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+              <label for="st3-cmp">your st3 link or its fingerprint (optional: checks the phrase gives the same link)</label><input id="st3-cmp" autocomplete="off" spellcheck="false">
+              <div class="row"><button class="btn" id="st3-restore-btn" type="button">Restore</button></div>
+            </div>
+            <p class="note" id="st3-active"></p>
+            <p class="note">This browser keeps no copy of the phrase: you enter it again in each session.</p>
+          </div>
           <div class="box"><div class="lbl" id="meta-lbl">meta-address</div><div class="mono" id="meta"></div></div>
           <div class="box"><div class="lbl">pay link</div><div class="mono" id="paylink"></div></div>
           <div class="row"><button class="btn ghost" id="copy-link">Copy link</button><button class="btn ghost" id="copy-meta">Copy meta-address</button></div>
           <p class="note" id="meta-pq-note" style="margin-top:12px"></p>
-          <details class="note"><summary>Older short link (v1)</summary><div class="mono" id="meta-v1"></div><p id="meta-v1-note">Still works and reaches the same keys. Links you shared before keep working.</p></details>
+          <details class="note"><summary>Older links (st2, v1)</summary><p id="meta-older-note"></p><div class="lbl">st2</div><div class="mono" id="meta-v2"></div><div class="lbl">v1</div><div class="mono" id="meta-v1"></div><p id="meta-v1-note">Still works and reaches the same keys. Links you shared before keep working.</p></details>
         </div>
         <div class="hint" id="recv-hint"></div>
       </div>
@@ -75,7 +94,7 @@
 
       <div class="pane" id="pane-pay" hidden>
         <h3>Pay a link</h3>
-        <label>recipient meta-address or link</label><input id="to-meta" placeholder="st2:… or https://app.deepyield.ai/stealth/?to=…" autocomplete="off" spellcheck="false">
+        <label>recipient meta-address or link</label><input id="to-meta" placeholder="st3:… or st2:… or a pay link" autocomplete="off" spellcheck="false">
         <div class="note" id="to-scheme"></div>
         <div class="row" style="gap:16px">
           <div style="flex:1;min-width:110px"><label>you pay</label><input id="amount" placeholder="5" inputmode="decimal"></div>

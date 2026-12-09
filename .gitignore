@@ -6,3 +6,5 @@ node_modules/
 web/vendor/webzjs/*
 !web/vendor/webzjs/SHA256SUMS
 !web/vendor/webzjs/README.md
+.env
+*.env

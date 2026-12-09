@@ -39,10 +39,22 @@ ANNOUNCER = "0x55649E01B5Df198D18D95b5cc5051630cfD45564".lower()
 _ADDR = re.compile(r"^0x[0-9a-f]{40}$"); _TXH = re.compile(r"^0x[0-9a-f]{64}$"); _UINT = re.compile(r"^[0-9]{1,18}$")     # строго: только маленькие буквы после lower(), ни пробелов, ни "_"
 # STEALTHPAY=<v4>,<v3> (общий env с релеером): первый -- текущий контракт (через него платит релеер), остальные -- прежние, как STEALTHPAY_LEGACY
 STEALTHPAYS = [a.strip().lower() for a in os.environ.get("STEALTHPAY", "").split(",")]
+# StealthPay v5 (docs/stealthpay-v5.md), только если задан: env STEALTHPAY_V5 или chains.json "stealthpay_v5" (пусто до развёртывания). Тогда он первый (текущий),
+# остальные -- прежние. Формат объявлений и Paid у v5 тот же, что у v4; меняется только то, что на один stealth-адрес может прийти несколько платежей
+# (от разных плательщиков): строки и так по (tx, log_index), /known смотрит любую строку адреса.
+# Аудит 1302 M-5: ПУСТОЕ значение env = не задано (берётся chains.json), иначе «STEALTHPAY_V5=» молча выключал бы v5 у индексатора.
+# Аудит 1304 L-12: STEALTHPAY_V5=off -- v5 выключен явно, что бы ни стояло в chains.json.
+_V5E = (os.environ.get("STEALTHPAY_V5") or "").strip()
+_V5 = "" if _V5E.lower() == "off" else (_V5E or (CC.get("stealthpay_v5") or "")).strip().lower()
+if _V5:
+    if not _ADDR.match(_V5):
+        raise SystemExit("STEALTHPAY_V5 / chains.json stealthpay_v5: bad address %r" % _V5[:12])
+    STEALTHPAYS = [_V5] + [a for a in STEALTHPAYS if a and a != _V5]
 STEALTHPAY = STEALTHPAYS[0]
 for _a in STEALTHPAYS:
     if not _ADDR.match(_a):         # аудит 1158 F-2: без адреса фильтр caller молча выключался -> /known признавал бы любое объявление с нужной metadata
-        raise SystemExit("STEALTHPAY: set a valid 0x address or a comma list of them (got %r)" % _a[:12])
+        raise SystemExit("STEALTHPAY: set a valid 0x address or a comma list of them (got %r). Rollback of v5 on a chain where v5 was the only pay contract: "
+                         "put the v5 address in STEALTHPAY (docs/stealthpay-v5.md section 8), not only in STEALTHPAY_LEGACY" % _a[:12])
 # Прежние StealthPay той же цепи (через запятую): их платежи остаются «нашими» -- /known их признаёт (релеер выводит с таких адресов), payer считается так же.
 # Индексатор и так читает ВСЕ объявления общего Announcer с START, так что строки старого контракта в БД есть; здесь только признание их платежами через Stealth.
 LEGACY = [a.strip().lower() for a in os.environ.get("STEALTHPAY_LEGACY", "").split(",") if a.strip()]
@@ -242,7 +254,64 @@ def init_db():
     c.execute("CREATE INDEX IF NOT EXISTS ann_stealth ON ann(stealth)")
     c.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS bh (block INTEGER PRIMARY KEY, hash TEXT)")        # аудит 1167 L-2: хэши концов обработанных диапазонов (последние BH_KEEP блоков): по ним находим точку, где цепь ещё совпадает
-    c.commit(); c.close()
+    c.commit(); pay_contracts_guard(c); c.close()
+
+
+# Аудит 1302 M-5: контракт оплаты, чьи строки индексатор уже признал (есть объявления через него), нельзя тихо убрать из конфигурации: без него новые
+# PQ-объявления через него отбрасываются, старые строки теряют «verified» и /known, релеер перестаёт выводить с этих адресов. Откат v5 = перенос адреса
+# в STEALTHPAY_LEGACY, не удаление. Множество хранится в meta.pay_contracts; при старте адрес из него, которого нет в PAY_CALLERS, останавливает запуск.
+# Сознательно убрать адрес: STEALTH_DROP_PAY_CONTRACTS=<0x..,0x..> (только для одного запуска, затем убрать из env).
+_served = set()
+
+
+def pay_contracts_guard(c):
+    """Аудит 1302 M-5 / 1304 M-2: КАЖДЫЙ настроенный контракт оплаты записывается в meta.pay_contracts при старте (не по первой строке), поэтому
+    убрать его потом нельзя молча. Контракт, НОВЫЙ для уже работающей БД (есть head), мог платить в блоках, которые индексатор прошёл без него:
+    PQ-объявления через него отброшены, у схемы 1 payer = tx.from. Тогда старт требует STEALTH_NEW_PAY_FROM_BLOCK=<блок развёртывания> (один запуск):
+    голова откатывается туда, строки этого контракта получают payer/paid заново (fix_rows), страницы переписываются. Первый запуск охраны на старой БД
+    (ключа ещё нет) принимает текущий набор как есть."""
+    raw = _meta_get(c, "pay_contracts")
+    stored = set(json.loads(raw or "[]"))
+    drop = {a.strip().lower() for a in os.environ.get("STEALTH_DROP_PAY_CONTRACTS", "").split(",") if a.strip()}
+    if drop: print("ALERT STEALTH_DROP_PAY_CONTRACTS is set (%s): remove it from the environment after this one start" % ",".join(sorted(drop)), flush=True)      # 1304 L-2
+    missing = sorted(stored - PAY_CALLERS - drop)
+    if missing:
+        raise SystemExit("pay contract(s) %s were served before and are missing from the config: append them to STEALTHPAY as previous contracts (a rollback moves an address there, "
+                         "it never removes it); to drop one on purpose set STEALTH_DROP_PAY_CONTRACTS for one start" % ", ".join(missing))
+    head = _meta_get(c, "head")
+    new = sorted(PAY_CALLERS - stored) if raw is not None else []
+    if new and head is not None:
+        fb = os.environ.get("STEALTH_NEW_PAY_FROM_BLOCK", "").strip()
+        if not fb.isdigit():
+            raise SystemExit("pay contract(s) %s are new to this database (head %s): payments through them in blocks already indexed were dropped or got the wrong payer. "
+                             "Start once with STEALTH_NEW_PAY_FROM_BLOCK=<deploy block of the contract> (the indexer re-reads from there), then remove it" % (", ".join(new), head))
+        fb = int(fb)
+        nl = tuple(new)
+        c.execute("UPDATE ann SET payer=NULL, paid=NULL WHERE caller IN (%s)" % ",".join("?" * len(nl)), nl); c.commit()      # fix_rows computes them again with the contract configured
+        if fb <= int(head):
+            rewind(int(head) - fb + 1)
+        print("ALERT new pay contract(s) %s: re-reading from block %d; their rows get payer/paid again" % (", ".join(new), fb), flush=True)
+    _served.clear(); _served.update((stored - drop) | PAY_CALLERS)
+    if _served != stored or raw is None:
+        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('pay_contracts',?)", (json.dumps(sorted(_served)),)); c.commit()
+        if raw is not None: _rewrite_all_pages(c, "pay contracts changed")      # 1304 L-2: "verified" on the static pages follows the new set
+    if raw is not None and _meta_get(c, "payer_rule") != "1302" and head is not None:
+        print("ALERT payers of old rows were computed by the pre-1302 rule: run stealth_indexer.py --refill-payers once (docs/stealthpay-v5.md section 8)", flush=True)      # 1304 L-1
+
+
+def _rewrite_all_pages(c, why):
+    """Все статические страницы заново (verified зависит от PAY_CALLERS), версия манифеста +1."""
+    if PAGES_DIR and c.execute("SELECT v FROM meta WHERE k='pages'").fetchone():
+        st = json.loads(c.execute("SELECT v FROM meta WHERE k='pages'").fetchone()[0])
+        for k in range(st["full"]): st["counts"][k] = _write_page(c, k)
+        st["version"] += 1; _save_pages(c, st)
+        print("pages rewritten (%s):" % why, st["full"], "version", st["version"], flush=True)
+
+
+def _served_add(c, caller):
+    """Первая строка через контракт оплаты: запомнить его (вызывается под _lock)."""
+    if caller in PAY_CALLERS and caller not in _served:
+        _served.add(caller); c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('pay_contracts',?)", (json.dumps(sorted(_served)),))
 
 
 def decode(log):
@@ -341,18 +410,51 @@ TRANSFER_T = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
 PAID_CAP = 1 << 62              # sqlite INTEGER = int64: сумма Transfer зажата, чтобы не переполнить колонку (порог $0.10 = 1e5, запас огромный)
 
 
-def _real_payer(rc, stealth):
-    """Настоящий плательщик по квитанции. Токеновый платёж через StealthPay: payWithAuthorization (газless, tx.from = релеер) -> Transfer токена
-    на контракт StealthPay, from = плательщик; payToken -> Transfer токена прямо на stealth-адрес (from = плательщик). payETH/нет логов -> tx.from."""
+AUTH_USED_T = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"    # EIP-3009 AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)
+
+
+def _li(lg):
+    try: return int(lg["logIndex"], 16) if isinstance(lg.get("logIndex"), str) else int(lg["logIndex"])
+    except Exception: return None
+
+
+def _real_payer(rc, stealth, log_index=None, meta=None, caller=None):
+    """Плательщик ИМЕННО этого объявления (аудит 1302 M-2), а не первого Transfer квитанции. StealthPay v5 разрешает несколько платежей на один адрес и чужой
+    Transfer в той же tx, поэтому плательщик привязан к платежу объявления:
+      1. токеновое объявление: ближайший ПЕРЕД объявлением (log_index) Transfer токена цепи на stealth с суммой ровно как в объявлении (нулевые не в счёт);
+         - он от контракта StealthPay (payWithAuthorization): плательщик -- from ближайшего перед ним Transfer на ТОТ ЖЕ контракт (caller) с суммой >= объявленной,
+           и если перед этим Transfer стоит AuthorizationUsed токена, его authorizer обязан совпасть с from (иначе None);
+         - иначе (payToken: transferFrom плательщик -> stealth) -- его from;
+      2. ETH-объявление (payETH): tx.from, только когда tx шла прямо в контракт (rc.to == caller); через чужой контракт плательщик неизвестен -> "".
+    "" = квитанция разобрана, плательщика нет (fix_rows не перечитывает); None = квитанции нет."""
     tx_from = (rc.get("from") or "").lower() or None
-    to_sp = to_st = None
-    for lg in rc.get("logs") or []:
-        t = lg.get("topics") or []
-        if (lg.get("address") or "").lower() != USDC or len(t) != 3 or t[0].lower() != TRANSFER_T: continue
-        frm, to = "0x" + t[1][-40:].lower(), "0x" + t[2][-40:].lower()
-        if to in PAY_CALLERS and to_sp is None: to_sp = frm
-        elif to == stealth and frm not in PAY_CALLERS and to_st is None: to_st = frm
-    return to_sp or to_st or tx_from
+    if log_index is None: return ""      # 1304 I-3: without the announcement's position the payment cannot be told apart: nobody is named
+    logs = sorted([lg for lg in rc.get("logs") or [] if _li(lg) is not None], key=_li)
+    tok, amt = _ann_amount(meta or "")
+    if log_index is not None and tok == USDC and amt > 0:
+        before = [lg for lg in logs if _li(lg) < log_index]
+        tr = lambda lg: (lg.get("address") or "").lower() == USDC and len(lg.get("topics") or []) == 3 and lg["topics"][0].lower() == TRANSFER_T
+        val = lambda lg: int(lg.get("data") or "0x0", 16) if (lg.get("data") or "0x") != "0x" else 0
+        for k in range(len(before) - 1, -1, -1):
+            lg = before[k]
+            try:
+                if not tr(lg) or "0x" + lg["topics"][2][-40:].lower() != stealth or val(lg) != amt: continue
+            except ValueError: continue
+            frm = "0x" + lg["topics"][1][-40:].lower()
+            if frm not in PAY_CALLERS: return frm                                   # payToken
+            for q in range(k - 1, -1, -1):                                           # payWithAuthorization: плательщик -> контракт
+                x = before[q]
+                try:
+                    if not tr(x) or "0x" + x["topics"][2][-40:].lower() != frm or val(x) < amt: continue
+                except ValueError: continue
+                payer = "0x" + x["topics"][1][-40:].lower()
+                au = before[q - 1] if q > 0 else None
+                if au and (au.get("address") or "").lower() == USDC and len(au.get("topics") or []) == 3 and au["topics"][0].lower() == AUTH_USED_T and "0x" + au["topics"][1][-40:].lower() != payer: return ""
+                return payer
+            return ""
+        return ""
+    to = (rc.get("to") or "").lower()
+    return tx_from if caller and to and to == caller else ""      # 1304 I-3: a contract creation (no rc.to) or another contract: nobody is named
 
 
 def _ann_amount(meta):
@@ -393,9 +495,9 @@ def _rc_key(r, rc, ag):
         logs = rc.get("logs") or []
         if any((lg.get("transactionHash") or "").lower() != tx for lg in logs): return None
         hx = lambda v: int(v, 16) if isinstance(v, str) else v        # аудит 1169 L-3: "0x1" и "0x01" -- одно число; сравниваем числа, не написание
-        return json.dumps([tx, (rc.get("blockHash") or "").lower(), hx(rc.get("blockNumber")), hx(rc.get("status")), (rc.get("from") or "").lower(),
+        return json.dumps([tx, (rc.get("blockHash") or "").lower(), hx(rc.get("blockNumber")), hx(rc.get("status")), (rc.get("from") or "").lower(), (rc.get("to") or "").lower(),      # 1302 M-2: to и AuthorizationUsed тоже решают payer
                            [[(lg.get("address") or "").lower(), [str(x).lower() for x in lg.get("topics") or []], (lg.get("data") or "").lower(), hx(lg.get("logIndex"))] for lg in logs
-                            if (lg.get("topics") or [""])[0].lower() == TRANSFER_T]])
+                            if (lg.get("topics") or [""])[0].lower() in (TRANSFER_T, AUTH_USED_T)]])
     except Exception: return None            # нет согласия по хэшу блока (или поле не разобралось) -- квитанции не верим, строка дозаполнится позже
 
 
@@ -421,7 +523,7 @@ def receipt_of(r, cache, ep=None, ag=None):
 
 def _payer_from(r, rc):
     if not rc: return None
-    if r["caller"] in PAY_CALLERS: return _real_payer(rc, r["stealth"])
+    if r["caller"] in PAY_CALLERS: return _real_payer(rc, r["stealth"], r.get("log_index"), r.get("meta"), r["caller"])
     return (rc.get("from") or "").lower() or None
 
 
@@ -436,6 +538,7 @@ def put_row(c, r, payers, ep=None, ag=None):
     with _lock:
         c.execute("INSERT OR IGNORE INTO ann(block,tx,log_index,scheme,stealth,caller,eph,meta,view_tag,payer,paid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (r["block"], r["tx"], r["log_index"], r["scheme"], r["stealth"], r["caller"], r["eph"], r["meta"], r["view_tag"], payer, paid))
+        _served_add(c, r["caller"])
 
 
 def _meta_get(c, k):
@@ -474,7 +577,7 @@ def fix_rows(c, ep, upto):
     _fix["after"] = rows[-1][0]
     cache = {}; ag = {}; changed = []; n = 0
     for id_, tx, stealth, caller, block, old, old_paid, li, meta in rows:
-        r = {"tx": tx, "stealth": stealth, "caller": caller, "block": block}
+        r = {"tx": tx, "stealth": stealth, "caller": caller, "block": block, "log_index": li, "meta": meta}
         rc = receipt_of(r, cache, ep, ag)
         if not rc: continue
         payer = _payer_from(r, rc); n += 1; paid = _paid_to(rc, stealth, li, meta)
@@ -491,7 +594,7 @@ def refill_payers():
     c = db(); cache = {}; ag = {}; n = ch = 0
     q = "SELECT id,tx,stealth,caller,payer,block,log_index,meta FROM ann WHERE caller IN (%s) OR payer IS NULL ORDER BY id" % ",".join("?" * len(PAY_CALLERS))
     for id_, tx, stealth, caller, old, block, li, meta in c.execute(q, tuple(PAY_CALLERS)).fetchall():
-        r = {"tx": tx, "stealth": stealth, "caller": caller, "block": block}
+        r = {"tx": tx, "stealth": stealth, "caller": caller, "block": block, "log_index": li, "meta": meta}
         rc = receipt_of(r, cache, None, ag)
         if not rc: continue
         new = _payer_from(r, rc); n += 1
@@ -499,11 +602,8 @@ def refill_payers():
         if new and new != old: ch += 1
         if len(cache) > 500: cache.clear(); ag.clear()
     c.commit()
-    if PAGES_DIR and c.execute("SELECT v FROM meta WHERE k='pages'").fetchone():
-        st = json.loads(c.execute("SELECT v FROM meta WHERE k='pages'").fetchone()[0])
-        for k in range(st["full"]): st["counts"][k] = _write_page(c, k)
-        st["version"] += 1; _save_pages(c, st)
-        print("pages rewritten:", st["full"], "version", st["version"], flush=True)
+    c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('payer_rule','1302')"); c.commit()      # 1304 L-1: old rows now follow the 1302 payer rule
+    _rewrite_all_pages(c, "refill-payers")
     print("refill-payers: checked", n, "changed", ch, flush=True)
 
 

@@ -12,11 +12,33 @@ export const AUTH_USED_TOPIC = topic("AuthorizationUsed(address,bytes32)");   //
 /** One row per stealth address (a verified one wins), but b0 = the EARLIEST block over every announcement of that address seen in the scan, verified or not, never the kept row's block alone:
  *  the hop counter scan starts there, so an undercount is impossible. Block 0 / unreadable = unknown (b0 null -> the scan falls back to the chain's pay-contract start); unknown is ABSORBING (audit 1180 M-1):
  *  once any row of the address has an unknown block b0 stays null, a later known block never replaces it. */
+/** StealthPay v5 (docs/stealthpay-v5.md): one address can now hold several announcements through our contract (each from another payer, e.g. a
+ *  third party's dust next to the real payment). The kept row is still one per address (balances and withdraws are per address); every other
+ *  announcement of it is listed in `also` (tx, block, token, amount, memo, v, pq) and every payer seen is in `payers`, so the page can show all of
+ *  them and refuse a withdraw to ANY of the payers, not only the one of the kept row. Same tx seen twice (a history page and the tail) counts once. */
+/** audit 1302 L-2: one announcement = one index row id (history pages and the tail share the ids); without an id (tests, old callers) the tx. Two announcements
+ *  of one address in ONE transaction are two entries (the old "same tx = same announcement" rule dropped the second one). */
+const aidOf = r => r.id != null && r.id !== "" && Number.isInteger(Number(r.id)) ? "#" + Number(r.id) : "tx:" + String(r.tx || "").toLowerCase();
+const alsoOf = r => ({ aid: r.aid || aidOf(r), tx: r.tx, block: r.block, token: r.token, amount: r.amount, memo: r.memo ?? null, memoError: !!r.memoError, v: !!r.v, pq: !!r.pq, payer: r.payer || null });
+/** audit 1302 L-2: the kept (headline) row is the verified announcement of the LARGEST amount (same coin), not the earliest one: a dust payment mined first no longer
+ *  takes the headline, the transaction link and the note slot. Different coins are not compared (the earlier stays). */
+const betterRow = (a, b) => {
+  if (!!a.v !== !!b.v) return !!a.v;
+  const ta = String(a.token || "").toLowerCase(), tb = String(b.token || "").toLowerCase();
+  return ta === tb && typeof a.amount === "bigint" && typeof b.amount === "bigint" && a.amount > b.amount;
+};
 export const foldRow = (rows, byStealth, rec) => {
   const sk = rec.stealth.toLowerCase(), at = byStealth.get(sk), b = Number(rec.block), blk = Number.isInteger(b) && b > 0 ? b : null;
-  if (at === undefined) { rec.b0 = blk; byStealth.set(sk, rows.length); rows.push(rec); return; }
+  rec.aid = aidOf(rec);
+  if (at === undefined) { rec.b0 = blk; rec.also = []; rec.payers = rec.payer ? [rec.payer] : []; byStealth.set(sk, rows.length); rows.push(rec); return; }
   const p = rows[at], b0 = p.b0 == null || blk == null ? null : Math.min(p.b0, blk);
-  if (rec.v && !p.v) rows[at] = rec; rows[at].b0 = b0;
+  const payers = [...(p.payers || [])]; if (rec.payer && !payers.some(x => x.toLowerCase() === rec.payer.toLowerCase())) payers.push(rec.payer);
+  const also = p.also || [], seen = p.aid === rec.aid || also.some(a => a.aid === rec.aid);      // the same announcement seen twice (a history page and the tail)
+  if (!seen) {
+    if (betterRow(rec, p)) { rec.also = [...also, alsoOf(p)]; rows[at] = rec; }      // a verified row wins (1159 M-1), then the larger amount (1302 L-2)
+    else p.also = [...also, alsoOf(rec)];
+  }
+  rows[at].b0 = b0; rows[at].payers = payers;
 };
 export const FETCH_TIMEOUT_MS = 15000;
 export const timeoutSignal = (ms = FETCH_TIMEOUT_MS) => {     // 1101 L-5: no chain/API fetch may hang forever. 1109 I-3: old browsers (no AbortSignal.timeout) get an AbortController + timer instead of no timeout at all
@@ -67,9 +89,9 @@ export async function fetchBatch(fetchFn, url, calls) {
 }
 const AUTH_STATE = "0xe94a0102";          // authorizationState(address,bytes32)
 /** Is this EIP-3009 authorization (authorizer, nonce) used (or cancelled) on the token? */
-export async function authorizationUsed(rpc, token, authorizer, nonce) {
+export async function authorizationUsed(rpc, token, authorizer, nonce, tag = "latest") {      // audit 1304 L-7: `tag` = a block number (hex) reads the state AT that block, never an endpoint's older "latest"
   if (!isAddr(authorizer) || !isHash(nonce)) throw new Error("bad authorization");
-  return word(await rpc("eth_call", [{ to: token, data: AUTH_STATE + pad(authorizer) + nonce.slice(2).toLowerCase() }, "latest"])) !== 0n;
+  return word(await rpc("eth_call", [{ to: token, data: AUTH_STATE + pad(authorizer) + nonce.slice(2).toLowerCase() }, tag])) !== 0n;
 }
 /** The receipt of `hash`, validated against the hash we asked for; null while not mined. */
 export async function fetchReceipt(rpc, hash) {
@@ -100,6 +122,9 @@ export function logSpanSince(validBeforeSec, nowSec = Math.floor(Date.now() / 10
   const elapsed = Math.max(0, nowSec - (Number(validBeforeSec) - lifeSec)) + 120;
   return Math.min(200000, Math.max(5000, Math.ceil(elapsed * 4)));
 }
+/** audit 1302 M-1: the log filter that finds the transaction of ONE signed EIP-3009 authorization: AuthorizationUsed(authorizer, nonce) of the token. A gasless
+ *  payment whose answer was lost is found by the payer's own authorization, never by "the last Paid(stealth)": with StealthPay v5 anyone can add a later Paid for the address. */
+export const authUsedFilter = (token, authorizer, nonce, validBeforeSec) => ({ address: token, topics: [AUTH_USED_TOPIC, "0x" + String(authorizer).toLowerCase().replace(/^0x/, "").padStart(64, "0"), String(nonce).toLowerCase()], span: logSpanSince(validBeforeSec) });
 /** Wait for the final receipt of `hash` on the chain. `expect(receipt)` must be true for a success, otherwise a mined transaction does not count as the thing we wanted.
  *  A replacement hash offered by the API (`follow()` -> hash) is polled only if the chain says it came from the same sender with the same nonce as the original transaction.
  *  -> { ok, hash } ; throws on timeout. */
@@ -112,7 +137,7 @@ export async function waitFinal(rpc, hash, { expect = null, follow = null, sleep
       if (rc && confirmations > 1) {        // 1109 I-8: "Done" only once the block is `confirmations` deep (a reorg could still revert the first inclusion)
         try { const bn = Number(word(await rpc("eth_blockNumber", []))), blk = Number(BigInt(rc.block)); if (!(bn - blk + 1 >= confirmations)) rc = null; } catch (e) { lastErr = e; rc = null; }
       }
-      if (rc) { if (!rc.ok) return { ok: false, hash: rc.hash }; if (expect && !expect(rc)) return { ok: false, hash: rc.hash, unexpected: true }; return { ok: true, hash: rc.hash, receipt: rc }; }
+      if (rc) { if (!rc.ok) return { ok: false, hash: rc.hash, block: rc.block }; if (expect && !expect(rc)) return { ok: false, hash: rc.hash, unexpected: true, block: rc.block }; return { ok: true, hash: rc.hash, receipt: rc }; }      // 1304 L-7: block of the mined receipt
     }
     if (!orig) orig = await tx(first).catch(() => null);
     if (follow && i % 3 === 2 && orig) {

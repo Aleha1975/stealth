@@ -71,7 +71,7 @@ try {
     check("chains: privateWithdraw flag on base and rh", CHAINS.base.privateWithdraw === true && CHAINS.rh.privateWithdraw === true); }
   // ---- quantum-private scheme (stealth-pq.js): vectors from server/pq_ref.py (kyber-py + coincurve + pycryptodome, independent code)
   const pqv = await (await fetch("./pq_vectors.json")).json();
-  for (const [i, v] of pqv.entries()) {
+  for (const [i, v] of pqv.filter(v => !v.kind).entries()) {      // st3 vectors ("kind": "st3") are checked in server/test_pq.mjs
     const kk = kemKeysFromRS(unhex(v.rs));
     const pk = { spendPriv: unhex(v.spend_priv), viewPriv: unhex(v.view_priv), spendPub: secpUtils.getPublicKey(unhex(v.spend_priv), true), viewPub: secpUtils.getPublicKey(unhex(v.view_priv), true), ...kk };
     check("pq vec" + i + ": ML-KEM keys == kyber-py", hex(keccak_256(kk.kemPub)) === v.kem_pub_keccak && hex(keccak_256(kk.kemSecret)) === v.kem_secret_keccak);

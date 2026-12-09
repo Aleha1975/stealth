@@ -44,6 +44,8 @@ Off-chain mitigations in place (unchanged, they cover v4):
   a new one-time address and asks again (gasless: up to two new addresses; own gas: once, after the user agrees).
 
 Next deployment (not planned yet): bind the latch to the payer, or require a minimum value in `payETH`.
+Update: StealthPay v5 (`src/StealthPayV5.sol`, `docs/stealthpay-v5.md`) binds the latch to the payer (`usedBy[stealth][payer]`, payer =
+`msg.sender` or the EIP-3009 signer). Written and tested, not deployed; v4 above stays the live contract until it is.
 
 ## L-8: an st2 link has no checksum (documented, needs a new link version)
 

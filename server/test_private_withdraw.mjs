@@ -485,7 +485,7 @@ try {
   await until(async () => await hintBad(), "guard: key wallet", 8000, 100);
   ok("guard: destination == key wallet refused in private mode, no quote requested", /Refused: that is the wallet your keys came from/.test(await R.text("pay-hint")) && mock.quotes.length === q0);
   await R.type("wd-to", payerA); await R.click("#btn-wd");     // the indexer now records the REAL payer (the signer) for a gasless payment, not the relayer (tx.from)
-  await until(async () => /that paid you/.test(await R.text("pay-hint")), "guard: payer", 8000, 100);
+  await until(async () => /that paid this address/.test(await R.text("pay-hint")), "guard: payer", 8000, 100);      // audit 1302 L-2 wording
   ok("guard: destination == real payer refused in private mode, no quote requested", mock.quotes.length === q0);
 
   // ---- B. preview (dry quote) -> confirm -> relayer -> submit -> status SUCCESS (4.95 < splitMin: one part)

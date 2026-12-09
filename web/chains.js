@@ -3,7 +3,10 @@
    Meta-address prefix is st:<key>: (v1) or st2:<key>: (v2, with the post-quantum ML-KEM key, web/stealth-pq.js).
    pq: true only once `stealthPay` points at a StealthPay v4 (accepts the PQ_SCHEME_ID blob). While false, a v2 link is paid
    with the classic scheme 1 (its spend/view keys are the same), with a note to the payer; v2 links are still shown.
-   Turning a chain on = set its stealthPay to the v4 address AND pq: true here, and STEALTHPAY=<v4>,<old> in its server env. */
+   Turning a chain on = set its stealthPay to the v4 address AND pq: true here, and STEALTHPAY=<v4>,<old> in its server env.
+   stealthPayV5: EMPTY until StealthPay v5 (src/StealthPayV5.sol, docs/stealthpay-v5.md) is deployed. When set, it is the pay contract of this page
+   (payContractOf) and stealthPay stays the previous one; set it together with server/chains.json "stealthpay_v5" (relayer + indexer), never alone:
+   the payment nonce binds the contract address, so the page and the relayer must name the same one. */
 export const DEFAULT_CHAIN = "rh";
 export const CHAINS = {
   base: {
@@ -13,6 +16,7 @@ export const CHAINS = {
     explorer: "https://basescan.org", explorerName: "Basescan",
     stealthPay: "0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf",   // v4 (quantum-private scheme 0x4C5051 = 5001297), Base block 67193026, Sourcify exact match. v3 0xC07f54984AbDa1EF76DaB6F602270B76a04E916d (block 53408013) and v2 0xc1b372731c1ee68ee89f212a05cb8ac9a7929f76: their payments are still scanned and withdrawn (neither depends on this address)
     pq: true,                                            // StealthPay v4: v2 links are paid quantum-private
+    stealthPayV5: "",                                    // StealthPay v5: empty until deployed (see the header)
     rpc: "https://mainnet.base.org",
     block_ms: 2000,                                      // block time in ms (the measured value of server/chains.json): zec-hop.js treats an RPC tip more than 60 s of blocks behind the indexer head as lagging (audit 1182 L-3)
     rpcs: ["https://mainnet.base.org", "https://base-rpc.publicnode.com"],   // read fail-over order (zec-hop.js rpcCall); rpc stays the primary for everything else
@@ -27,6 +31,7 @@ export const CHAINS = {
     explorer: "https://robinhoodchain.blockscout.com", explorerName: "Blockscout",
     stealthPay: "0x6f488f9036519b9eb0f3db98b76c2c1b02b08ac7",   // v3, deployed 2026-10-29, Sourcify exact match
     pq: false,                                           // set true together with stealthPay = the v4 address (v3 refuses the PQ blob)
+    stealthPayV5: "",                                    // StealthPay v5: empty until deployed (v5 accepts the PQ blob too)
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     block_ms: 104,                                       // measured (server/chains.json), see base
     rpcs: ["https://rpc.mainnet.chain.robinhood.com"],
@@ -69,14 +74,78 @@ export function pqPayNote(version, chain) {
   if (version === 1 && chain && chain.pq) return "Tip: this was an older link; a new link from the receiver makes payments quantum-private.";
   return "";
 }
+/** docs/pq-seed-v3.md section 6: an st3 link is paid only with the PQ scheme; on a pq: false chain it is refused before any signature. "" = payable. */
+export function st3Refusal(version, chain) {
+  return version === 3 && !(chain && chain.pq) ? "This link needs quantum-private payments, which are not enabled on " + ((chain && chain.name) || "this chain") + " yet. Nothing was signed." : "";
+}
+/** docs/pq-seed-v3.md section 7 (mode 3a, privacy phrase, no local copy). Only for chains with pq: true. Never "fully quantum secure". */
+export function st3ReceiveText(chain) {
+  if (!(chain && chain.pq)) return null;
+  return { label: "meta-address · quantum-private (st3)",
+    note: "Quantum-private: payments made to this link with the quantum-private scheme (marked so in your list) can't be linked to you by someone who starts from your link, the chain or your wallet's public key, even with a future quantum computer, as long as your privacy phrase stays secret. Payments to your older links are not covered. Funds stay under ordinary ECDSA keys.",
+    older: "Payments to your older link can be seen by someone who breaks your wallet's key.",
+    lose: "If you lose this phrase, payments to this link cannot be found or spent by anyone, including you. There is no recovery." };
+}
+/** docs/pq-seed-v3.md section 6 / audit 1296 L-13, 1298 L-16: the label of a found payment by the key set that matched it. kset: "st3" | "st2" | "legacy". */
+export function pqRowLabel(kset, pq, oldTag) {
+  if (!pq) return kset === "st3" ? "classic" : "";
+  const base = kset === "st3" ? "quantum-private" : "quantum-private (older link: limited protection)";
+  return oldTag ? base + " · old view tag: limited" : base;
+}
 /** audit 1296 L-8: the scheme a link of `version` will be paid with on `chain`, shown BEFORE the signature (under the "to" field, in the
  *  confirmation text and in the hint at the wallet prompt), not only after payment. */
 export function pqSchemeNote(version, chain) {
   const name = (chain && chain.name) || "this chain";
+  if (version === 3 && chain && chain.pq) return "Quantum-private payment (hybrid scheme, st3 link): it protects who got paid, against someone who starts from the link, the chain or the receiver's wallet key, as long as the receiver's privacy phrase stays secret; the funds stay under ordinary ECDSA keys.";
+  if (version === 3) return "This link needs quantum-private payments, which are not enabled on " + name + " yet. Nothing can be sent to it here.";
+  if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme, older st2 link: limited protection, someone who later breaks the receiver's wallet key can find it): it protects who got paid against someone who starts from the link and the chain; the funds stay under ordinary ECDSA keys.";
   if (version === 2 && chain && chain.pq) return "Quantum-private payment (hybrid scheme): it protects who got paid against someone who starts from the link and the chain; the funds stay under ordinary ECDSA keys.";
   if (version === 2) return "Classic scheme: quantum-private payments are not enabled on " + name + " yet.";
   if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
   return "Classic scheme.";
+}
+/** audit 1302 M-3: the st3 fingerprint is the payer's only defence against a link swapped on the way (docs/pq-seed-v3.md section 4): it is shown under the
+ *  "to" field and in the confirmation, always for the link that is actually paid. "" when there is none (st2 / v1 links carry no fingerprint). */
+/** audit 1304 M-1: the receiver's link a page URL carries (#to= first, then the old ?to=), or "". */
+export function urlToOf(search, hash) {
+  return new URLSearchParams(String(hash || "").replace(/^#/, "")).get("to") || new URLSearchParams(String(search || "")).get("to") || "";
+}
+/** audit 1304 L-9: the fingerprint line under the "to" field; on a chain with quantum-private links a link WITHOUT a fingerprint is itself the warning. */
+export function fpLineOf(fp, chain) {
+  return fp ? st3FpText(fp) : chain && chain.pq ? "This link has no fingerprint. If the receiver gave you one, this is not their link: do not pay." : "";
+}
+export function st3FpText(fp) {
+  return fp ? "Receiver's link fingerprint: " + fp + ". Compare all 20 characters with the receiver over another channel (a call, a chat you trust) before you pay: a link swapped on the way has another fingerprint." : "";
+}
+/** audit 1302 M-4: the label, note and "older links" text of the receive box. `active` = the st3 set shown as THE link, or null: then the box holds the
+ *  st2 link and NEVER keeps the st3 label, the st3 claim or a fingerprint of an earlier account. */
+export function receiveBoxText(chain, active) {
+  const t3 = st3ReceiveText(chain);
+  if (active && t3) return { label: t3.label, note: t3.note + " Fingerprint: " + active.fp + " (compare it with the payer over another channel).", older: t3.older };
+  const t = pqReceiveText(chain); return { label: t.label, note: t.note, older: "" };
+}
+/** audit 1302 L-11 / L-16: the receiver's link inside what the user pasted. A pay link (http/https) is unwrapped only when it is this page's own site and folder
+ *  (#to= first, then the older ?to=); a bare st:/st2:/st3: link is returned as it is and must pass its own parser (never unwrapped: "st3:..?to=st3:.." is refused there).
+ *  `here` = this page's URL (location.href). Throws on a pay link of another site or one without a receiver link. */
+export function linkFromInput(s, here) {
+  s = String(s || "").trim();
+  if (!/^https?:\/\//i.test(s)) return s;
+  let u; try { u = new URL(s); } catch { throw new Error("That is not a valid link."); }
+  if (here) { const h = new URL(here), dir = p => p.replace(/[^/]*$/, "");
+    if (u.origin !== h.origin || dir(u.pathname) !== dir(h.pathname)) throw new Error("That pay link belongs to another site (" + u.origin + "). Paste the receiver's st2:/st3: link itself, or open their pay link directly."); }
+  const to = new URLSearchParams(u.hash.replace(/^#/, "")).get("to") || u.searchParams.get("to");
+  if (!to) throw new Error("That page link carries no receiver link.");
+  return to.trim();
+}
+/** audit 1302 L-16: the receiver's link of a pay link travels in the fragment (#to=), which the browser never sends to the web server. */
+export function payLinkOf(base, chainKey, defaultKey, link) {
+  return base + "app.html" + (chainKey === defaultKey ? "" : "?chain=" + chainKey) + "#to=" + link;
+}
+/** The contract this page pays through: StealthPay v5 when chain.stealthPayV5 is set (a valid address), else chain.stealthPay. -> { address, v5 } */
+export function payContractOf(chain) {
+  const v5 = String((chain && chain.stealthPayV5) || "").trim();
+  if (v5 && !/^0x[0-9a-fA-F]{40}$/.test(v5)) throw new Error("bad stealthPayV5 address in chains.js");
+  return v5 ? { address: v5, v5: true } : { address: (chain && chain.stealthPay) || null, v5: false };
 }
 /** audit 1298 I-7: own keys only ("constructor" or "__proto__" is not a chain). */
 const chainByKey = k => typeof k === "string" && Object.prototype.hasOwnProperty.call(CHAINS, k) ? CHAINS[k] : null;
@@ -85,14 +154,15 @@ export function unknownChainOfMeta(s) {
   const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
   return m && !chainByKey(m[1]) ? m[1] : null;
 }
-/** Chain a meta-address was made for (st:<key>:0x... or st2:<key>:...), or null if it has no prefix / unknown prefix. */
+/** Chain a meta-address was made for (st:<key>:0x..., st2:<key>:... or st3:<key>:...), or null if it has no prefix / unknown prefix. */
 export function chainOfMeta(s) {
-  const m = String(s).trim().match(/^st2?:([a-z0-9]+):/);
+  const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
   return m ? chainByKey(m[1]) : null;
 }
-export function pickChain(search = (typeof location !== "undefined" ? location.search : "")) {
-  const q = new URLSearchParams(search);
-  return chainByKey(q.get("chain")) || chainOfMeta(q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
+export function pickChain(search, hash = "") {
+  if (search === undefined) { search = typeof location !== "undefined" ? location.search : ""; hash = typeof location !== "undefined" ? location.hash : ""; }      // no argument = this page's own URL (query and fragment)
+  const q = new URLSearchParams(search), h = new URLSearchParams(String(hash || "").replace(/^#/, ""));      // audit 1302 L-16: the link may be in the fragment
+  return chainByKey(q.get("chain")) || chainOfMeta(h.get("to") || q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
 }
 /** wallet_addEthereumChain parameters. */
 export const addChainParams = c => ({ chainId: c.chainHex, chainName: c.name, nativeCurrency: { name: c.native.name, symbol: c.native.symbol, decimals: c.native.decimals }, rpcUrls: [...new Set([c.rpc, ...(c.rpcs || [])])], blockExplorerUrls: [c.explorer] });
