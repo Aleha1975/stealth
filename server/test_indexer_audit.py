@@ -39,7 +39,7 @@ def mk_log(block, idx, stealth, caller, amount, n=None):
     eph = bytes.fromhex("02" + "ab" * 32)
     pad = lambda b: b + b"\0" * (-len(b) % 32)
     d = bytes.fromhex(w(64) + w(64 + 32 + 64)) + bytes.fromhex(w(33)) + pad(eph) + bytes.fromhex(w(len(meta))) + pad(meta)
-    return {"blockNumber": hex(block), "blockHash": H(block), "logIndex": hex(idx), "transactionHash": TX(n if n is not None else block * 100 + idx), "data": "0x" + d.hex(),
+    return {"blockNumber": hex(block), "blockHash": H(block), "logIndex": hex(idx + 10), "transactionHash": TX(n if n is not None else block * 100 + idx), "data": "0x" + d.hex(),
             "topics": ["0x" + "5" * 64, "0x" + w(1), "0x" + w(int(stealth, 16)), "0x" + w(int(caller, 16))]}
 
 
@@ -92,7 +92,7 @@ def serve(m):
 
 def put(m, block, idx, stealth, caller, amount, paid, n=None, payer=None):
     c = m.db(); c.execute("INSERT INTO ann(block,tx,log_index,scheme,stealth,caller,eph,meta,view_tag,payer,paid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                          (block, TX(n if n is not None else block * 100 + idx), idx, 1, stealth, caller, "0x02" + "ab" * 32, "0x11a9059cbb" + USDC[2:] + w(amount), "0x11", payer, paid)); c.commit(); c.close()
+                          (block, TX(n if n is not None else block * 100 + idx), idx + 10, 1, stealth, caller, "0x02" + "ab" * 32, "0x11a9059cbb" + USDC[2:] + w(amount), "0x11", payer, paid)); c.commit(); c.close()
 
 
 def meta_set(m, **kv):
@@ -802,6 +802,56 @@ code = "\n".join(l.split("#")[0] for l in ng.splitlines())
 wl = code[code.index("location ~ \\.wasm$"):]
 check("I-3 no include mime.types / outer types{} (no duplicate-extension warning)", "include mime.types" not in code and code.count("types {") == 1)
 check("I-3 the .wasm location serves application/wasm via empty types{} + default_type", "types { }" in wl and "default_type application/wasm" in wl)
+
+# ---- audit 1302 M-2: the payer belongs to the announcement's OWN payment, not to the first Transfer of the receipt
+m = load()
+AU = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
+ATT = "0x00000000000000000000000000000000000000a7"; VIC = "0x00000000000000000000000000000000000000c5"; FEEW = "0x00000000000000000000000000000000000000fe"; ROUTER = "0x00000000000000000000000000000000000000d0"
+trl = lambda i, a, b, v: {"address": USDC, "logIndex": hex(i), "topics": [TT, "0x" + w(int(a, 16)), "0x" + w(int(b, 16))], "data": "0x" + w(v)}
+aul = lambda i, a: {"address": USDC, "logIndex": hex(i), "topics": [AU, "0x" + w(int(a, 16)), "0x" + "77" * 32], "data": "0x"}
+tokmeta = lambda v: "0x11a9059cbb" + USDC[2:] + w(v)
+ethmeta = "0x11" + "d0e30db0" + "ee" * 20 + w(10 ** 15)
+rp = lambda rc, li, meta: m._payer_from({"tx": TX(1), "stealth": S(1), "caller": V3, "log_index": li, "meta": meta}, rc)
+A = {"from": ROUTER, "to": ROUTER, "logs": [trl(0, ATT, V3, 1), aul(1, PAYER), trl(2, PAYER, V3, 5_100_000), trl(3, V3, FEEW, 100_000), trl(4, V3, S(1), 5_000_000)]}
+check("1302 M-2 path A: a 1-unit Transfer to the pay contract BEFORE the payer's authorized payment does not hide the payer", rp(A, 5, tokmeta(5_000_000)) == PAYER)
+check("1302 M-2 path A: the old first-Transfer rule would have named the attacker (fallback without a log position)", rp(A, None, tokmeta(5_000_000)) == ATT)
+A0 = {"from": ROUTER, "to": ROUTER, "logs": [trl(0, VIC, V3, 0), aul(1, PAYER), trl(2, PAYER, V3, 5_000_000), trl(3, V3, S(1), 5_000_000)]}
+check("1302 M-2 a zero-value Transfer of any address to the pay contract is ignored", rp(A0, 4, tokmeta(5_000_000)) == PAYER)
+AM = {"from": ROUTER, "to": ROUTER, "logs": [aul(0, ATT), trl(1, PAYER, V3, 5_000_000), trl(2, V3, S(1), 5_000_000)]}
+check("1302 M-2 an AuthorizationUsed whose authorizer is not the Transfer's sender gives no payer", rp(AM, 3, tokmeta(5_000_000)) == "")
+TWO = {"from": ROUTER, "to": ROUTER, "logs": [trl(0, ATT, S(1), 1), trl(2, VIC, V3, 3_000_000), trl(3, V3, S(1), 3_000_000), aul(5, PAYER), trl(6, PAYER, V3, 5_000_000), trl(7, V3, S(1), 5_000_000)]}
+check("1302 M-2 two payments to one address in one tx: each announcement gets its own payer", rp(TWO, 4, tokmeta(3_000_000)) == VIC and rp(TWO, 8, tokmeta(5_000_000)) == PAYER and rp(TWO, 1, tokmeta(1)) == ATT)
+PT = {"from": ROUTER, "to": V3, "logs": [trl(0, PAYER, S(1), 5_000_000)]}
+check("1302 M-2 payToken: the sender of the Transfer to the stealth address with the announced amount", rp(PT, 1, tokmeta(5_000_000)) == PAYER)
+B = {"from": ATT, "to": ROUTER, "logs": [trl(0, VIC, V3, 0)]}
+check("1302 M-2 path B: payETH through another contract (after a 0-value transferFrom of a victim) stores NO payer, never the victim", rp(B, 1, ethmeta) == "")
+check("1302 M-2 payETH sent straight to the pay contract: tx.from is the payer", rp({"from": ATT, "to": V3, "logs": []}, 0, ethmeta) == ATT)
+_src = open(os.path.join(HERE, "stealth_indexer.py")).read()
+check("1302 M-2 _rc_key covers rc.to and AuthorizationUsed logs (both decide the payer, both must agree between endpoints)", "AUTH_USED_T)]])" in _src and '(rc.get("to") or "").lower(),' in _src)
+
+# ---- audit 1302 M-5: a pay contract that has rows can never silently leave the config (rollback = move to STEALTHPAY_LEGACY)
+V5X = "0x00000000000000000000000000000000000005b5"
+dbp = os.path.join(tempfile.mkdtemp(), "m5.db")
+m = load(STEALTH_DB=dbp, STEALTHPAY_V5=V5X)
+check("1302 M-5 STEALTHPAY_V5 puts v5 first and keeps the previous contract", m.STEALTHPAY == V5X and V3 in m.PAY_CALLERS)
+pc = m.db(); m.put_row(pc, dict(scheme=1, eph="0x02" + "ab" * 32, meta=tokmeta(5_000_000), view_tag="0x11", log_index=1, block=10, tx=TX(9), stealth=S(9), caller=V5X), {TX(9): None}); pc.commit()
+check("1302 M-5 the first v5 row records v5 as a served pay contract", V5X in json.loads(pc.execute("SELECT v FROM meta WHERE k='pay_contracts'").fetchone()[0])); pc.close()
+os.environ.pop("STEALTHPAY_V5", None)
+try: load(STEALTH_DB=dbp); r = False
+except SystemExit as e: r = "STEALTHPAY_LEGACY" in str(e) and V5X in str(e)
+check("1302 M-5 restart with v5 removed from the config (the old rollback): refused, names the address and the fix", r)
+try: load(STEALTH_DB=dbp, STEALTHPAY_V5=""); r = False
+except SystemExit: r = True
+os.environ.pop("STEALTHPAY_V5", None)
+check("1302 M-5 an EMPTY STEALTHPAY_V5 is 'not set' (chains.json decides) and does not remove v5 either", r)
+try: m = load(STEALTH_DB=dbp, STEALTHPAY_LEGACY=V5X); r = V5X in m.PAY_CALLERS and m.STEALTHPAY == V3
+except SystemExit: r = False
+os.environ.pop("STEALTHPAY_LEGACY", None)
+check("1302 M-5 rollback done right: v5 moved to STEALTHPAY_LEGACY starts, v5 rows stay ours", r)
+try: load(STEALTH_DB=dbp, STEALTH_DROP_PAY_CONTRACTS=V5X); r = True
+except SystemExit: r = False
+os.environ.pop("STEALTH_DROP_PAY_CONTRACTS", None)
+check("1302 M-5 a deliberate drop (STEALTH_DROP_PAY_CONTRACTS) is possible", r)
 
 print("%d passed, %d failed" % (ok, fail), flush=True)
 os._exit(1 if fail else 0)      # the indexer threads of the fakes are daemons: a normal interpreter exit can abort (Python 3.9, exit 134) after all checks passed
