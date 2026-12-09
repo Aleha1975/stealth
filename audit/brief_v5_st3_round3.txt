@@ -1,0 +1,42 @@
+StealthPay v5 + st3 links: round 3 brief (answers audit 1304, which reviewed a442fb2)
+
+Branch: v5-st3. Code commit to review: 9c88d71 (round-3 commits 0e3f357, 4f09f3c, 4b29090, b1a718d, 9c88d71 on top of 4ee2921).
+v5 is NOT deployed; stealthPayV5 / stealthpay_v5 stay empty. Detail and reasons: audit/stealthpay-v5-residuals.md (section "Audit 1304").
+
+Medium
+M-1 FIXED. hashchange/popstate re-read the URL link into the field and re-run showScheme (another chain reloads); at pay time a field filled from the URL is refused if the URL now holds another link. Tests: browser e2e (rh, base) same-tab #to= replaces the receiver; test_web_units "1304 M-1".
+M-2 FIXED. Every configured pay contract is recorded in meta.pay_contracts at start-up (not on its first row), so the wrong-way rollback is refused. A contract new to a database that has a head is refused until STEALTH_NEW_PAY_FROM_BLOCK is given once: head rewound there, the contract's rows get payer/paid again. Docs section 8 order: indexer, relayer, page. Tests: test_indexer_audit "1304 M-2" (6 checks).
+
+Low
+L-1 FIXED (process). --refill-payers is a mandatory step in section 8; ALERT at each start until it ran (meta flag payer_rule).
+L-2 FIXED. Pages rewritten and version bumped when the pay-contract set changes; ALERT on every start while STEALTH_DROP_PAY_CONTRACTS is set.
+L-3 FIXED (message + docs). Start error names the v5-only rollback; section 8: on a v5-only chain the relayer stays paused.
+L-4 FIXED. Restore compare uses linkFromInput then parseMetaV3.
+L-5 FIXED. Own-gas confirm runs for own || token !== "TOKEN".
+L-6 FIXED. v5, relayer says "used", chain shows neither: stop, say the signature stays valid until its expiry; no automatic re-sign.
+L-7 FIXED. Authorization read at the receipt's block; when unused the page says the signature stays valid and may be public until HH:MM.
+L-8 FIXED. Relayed success needs the payer's own AuthorizationUsed in the receipt; follow-up also for a mined-but-unexpected receipt.
+L-9 FIXED. On a pq chain a link without fingerprint says this is itself the warning (field line and confirmation).
+L-10 FIXED. Start-up identity probe; a definite mismatch (probe or first payment) pauses for good: stats pay_enabled false + pay_paused, ALERT logged, refused before any RPC read. Test: test_v5_e2e "1304 L-10".
+L-11 PARTLY FIXED. STEALTH_PAY_PAUSE=1 (stats pay_enabled false); v5 authorizations living > 900 s + 120 s refused. Open: no cap for v4 (old clients and fork suite sign 1 h), watcher does not persist validBefore; covered by the 15-minute pause in section 8.
+L-12 FIXED. STEALTHPAY_V5=off in indexer and relayer; relayer start line names the pay contract and its source.
+L-13 FIXED. Env examples and section 8: STEALTHPAY_V5=off and append v5 to STEALTHPAY (serves indexer and relayer).
+L-14 FIXED (docs). Sentence corrected; getCode(from) refusal not added (accepted: self-griefing bounded by the gas budget).
+L-15 FIXED (docs). Section 8: the gate is not a control; the on-chain step follows every broadcast and every resume.
+L-16 DOCS. Section 8 fork test adds same nonce from two signers, changed amount/window, USDG log order into the indexer test. Proof needs the real token (precondition); auth.from in paymentNonce left for the deploy decision.
+L-17 FIXED (docs). Live payToken + payWithAuthorization per chain before the switch; gas margin on 4663.
+
+Informational
+I-1 ACCEPTED. Self-payment only by X's key holder; no bytecode change in a converging round.
+I-2 ACCEPTED. Script table is the control.
+I-3 FIXED. No log position or no rc.to: nobody is named.
+I-4 ACCEPTED. Worst case is a "check before paying again" message.
+I-5 FIXED. seed_clash() in pq_ref.py, normative paragraph in docs/pq-seed-v3.md, vectors asserted clean.
+I-6 PARTLY FIXED. Scan message spacing; failed compare clears the phrase. Fragment in history / Announcer copies: by design.
+I-7 ACCEPTED. Self-inflicted; nothing double-spent.
+I-8 ACCEPTED. Fails closed.
+I-9 ACCEPTED. By design.
+
+Tests (offline; free RPCs only for forks)
+forge 74/74; test_pq 176/0; test_web_units 511 checks all passed (incl. ES-module parse check); indexer pq 46/0, legacy 15/0, audit 201/0; ops_install 103/0; sanctions pass; relayer_recovery 117/117; pay_e2e pass; v5_e2e 15/15; browser e2e rh and base pass.
+Known baseline failures unchanged: fork_e2e 6/242 (B12 M-2, B14 1120 L-1, B14 1124 F1, B14 1124 F2/F4, B14 1116 I-5, C3); indexer_fork /known false; test_local section 3 "accepted = 0".
