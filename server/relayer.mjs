@@ -77,6 +77,15 @@ const ANNOUNCER_5564 = "0x55649E01B5Df198D18D95b5cc5051630cfD45564";      // ERC
 // and every later request is refused before any RPC read. STEALTH_PAY_PAUSE=1 is the operator's switch for the same pause (docs/stealthpay-v5.md section 8).
 let payPaused = String(E.STEALTH_PAY_PAUSE || "").trim() === "1" ? "payments are paused by the operator" : null;
 const pausePay = msg => { if (!payPaused) { payPaused = msg; log("ALERT " + msg); } return new Refusal(msg, { honest: true, net: true }); };
+// audit 1305 L-7: one odd answer (an empty result from a lagging backend, an RPC error sent with HTTP 200) must not pause payments until a restart:
+// the pause is set only after STEALTH_PAY_PAUSE_AFTER (default 3) bad identity answers in a row; a good answer resets the count.
+const PAUSE_AFTER = Math.max(1, Math.floor(Number(E.STEALTH_PAY_PAUSE_AFTER || 3)) || 3), PROBE_GAP_MS = Math.max(0, Number(E.STEALTH_PAY_PROBE_GAP_MS || 1000));
+let identBad = 0;
+const identFail = msg => {
+  if (++identBad >= PAUSE_AFTER) return pausePay(msg);
+  log("WARN pay contract identity not confirmed (" + identBad + " of " + PAUSE_AFTER + " before a pause): " + msg);
+  return new Refusal(msg + " (not confirmed yet, try again shortly)", { honest: true, net: true });
+};
 const MSG_NOT_V5 = "payments are paused: the configured StealthPay v5 address is not a v5 contract", MSG_V5_IDENT = "payments are paused: the configured StealthPay v5 has another token or announcer than this chain's",
   MSG_V5_UNCONF = "payments are paused: the pay contract is a StealthPay v5 but is not configured as STEALTHPAY_V5";
 let v5Proven = false;      // v5: VERSION() == 5 is read once before the first payment, so a wrong address in the config pauses payments instead of reading usedBy on a v4
@@ -989,16 +998,16 @@ export async function relayPay(b, ip, ctx = {}) {
     // audit 1102 M-1: ONE cheap read first -- a self-signed junk request from an empty wallet costs one RPC instead of five
     const versionOf = async () => { try { return await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; return null; } };      // a revert (no VERSION()) = not v5
     if (PAY_IS_V5 && !v5Proven) {
-      if ((await versionOf()) !== 5n) throw pausePay(MSG_NOT_V5);
+      if ((await versionOf()) !== 5n) throw identFail(MSG_NOT_V5);
       // audit 1302 L-4: VERSION() proves the interface, not the deployment: its token and announcer must be this chain's (another announcer = payments nobody finds)
       const [tk, an] = await Promise.all([pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "TOKEN" }), pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "ANNOUNCER" })]);
-      if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) throw pausePay(MSG_V5_IDENT);
-      v5Proven = true; }
+      if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) throw identFail(MSG_V5_IDENT);
+      v5Proven = true; identBad = 0; }
     const bal = await pub.readContract({ address: TOKEN, abi, functionName: "balanceOf", args: [from] });
     if (bal < amount) throw new Refusal("the wallet holds less than the amount", { honest: true });
     if (!PAY_IS_V5 && !v5Proven) {      // audit 1302 L-3, other direction: a v5 put in the plain STEALTHPAY list would be read with used(), which v5 lacks. Once, after the cheap balance read (1102 M-1)
-      if ((await versionOf()) === 5n) throw pausePay(MSG_V5_UNCONF);
-      v5Proven = true; }
+      if ((await versionOf()) === 5n) throw identFail(MSG_V5_UNCONF);
+      v5Proven = true; identBad = 0; }
     const [onchain, code, bw, spent] = await Promise.all([
       pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "paymentNonce", args: [token, stealth, eph, tag, fee, feeTo] }),
       pub.getCode({ address: stealth }),
@@ -1047,14 +1056,18 @@ export async function statusOf(h) {
 }
 /** audit 1304 L-10: the pay contract's identity is read once at start-up (the same checks as before the first payment); a definite mismatch pauses payments. */
 async function probePay() {
-  if (!STEALTHPAY || payPaused) return;
-  let v = null; try { v = await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; v = null; }
-  if (PAY_IS_V5) {
-    if (v !== 5n) { pausePay(MSG_NOT_V5); return; }
-    const [tk, an] = await Promise.all([pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "TOKEN" }), pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "ANNOUNCER" })]);
-    if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) { pausePay(MSG_V5_IDENT); return; }
-  } else if (v === 5n) { pausePay(MSG_V5_UNCONF); return; }
-  // a match does not set v5Proven: the first payment still reads the identity itself (same RPC pattern per request as before)
+  for (let i = 0; i < PAUSE_AFTER && STEALTHPAY && !payPaused; i++) {      // audit 1305 L-7: up to PAUSE_AFTER reads; a pause needs all of them bad
+    if (i) await new Promise(z => setTimeout(z, PROBE_GAP_MS));
+    let v = null; try { v = await pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "VERSION" }); } catch (e) { if (isTransport(e)) throw e; v = null; }
+    let bad = null;
+    if (PAY_IS_V5) {
+      if (v !== 5n) bad = MSG_NOT_V5;
+      else { const [tk, an] = await Promise.all([pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "TOKEN" }), pub.readContract({ address: STEALTHPAY, abi: payAbi, functionName: "ANNOUNCER" })]);
+        if (getAddress(tk) !== TOKEN || getAddress(an) !== getAddress(ANNOUNCER_5564)) bad = MSG_V5_IDENT; }
+    } else if (v === 5n) bad = MSG_V5_UNCONF;
+    if (!bad) { identBad = 0; return; }      // a match does not set v5Proven: the first payment still reads the identity itself (same RPC pattern per request as before)
+    identFail(bad);
+  }
 }
 export const stats = () => { roll(); return { chain: CHAIN, relayer: account.address, gas_spent_today_eth: formatEther(st.gas), gas_budget_eth: formatEther(GAS_BUDGET_WEI_PER_DAY), fee_min: FEE_MIN.toString(), pay_enabled: !!STEALTHPAY && !payPaused, pay_paused: payPaused, stealthpay: STEALTHPAY, stealthpay_version: PAY_IS_V5 ? 5 : null, pay_fee: PAY_FEE.toString(), pay_fee_min: PAY_FEE_MIN.toString(), pay_fee_bps: PAY_FEE_BPS, sends: tmStats.n, avg_lock_wait_ms: tmStats.n ? Math.round(tmStats.wait / tmStats.n) : 0, max_lock_wait_ms: tmStats.maxWait, avg_send_ms: tmStats.n ? Math.round(tmStats.send / tmStats.n) : 0 }; };
 

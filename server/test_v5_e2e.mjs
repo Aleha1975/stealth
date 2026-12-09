@@ -18,7 +18,7 @@ import crypto from "crypto";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const freePort = () => new Promise(r => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
-const [APORT, RPORT, R2PORT, IPORT, R3PORT] = [await freePort(), await freePort(), await freePort(), await freePort(), await freePort()];
+const [APORT, RPORT, R2PORT, IPORT, R3PORT, R4PORT] = [await freePort(), await freePort(), await freePort(), await freePort(), await freePort(), await freePort()];
 const RPC = "http://127.0.0.1:" + APORT, RELAY = "http://127.0.0.1:" + RPORT, RELAY2 = "http://127.0.0.1:" + R2PORT, RELAY3 = "http://127.0.0.1:" + R3PORT;
 const TOKEN = CHAINS.rh.token.address, HOLDER = "0x0000000000000000000000000000000000000001", ANNOUNCER = "0x55649E01B5Df198D18D95b5cc5051630cfD45564";
 const V3 = getAddress(CHAINS.rh.stealthPay);
@@ -95,11 +95,18 @@ try {
   // audit 1302 L-3: the v5 address put in the plain STEALTHPAY list (no STEALTHPAY_V5): the relayer finds VERSION() == 5 itself and pauses (it would read used() on v5)
   const rk3 = generatePrivateKey(); await rpc("anvil_setBalance", [privateKeyToAccount(rk3).address, toHex(10n ** 18n)]);
   await startRelayer(R3PORT, { STEALTHPAY: SP, RELAYER_KEY: rk3, STEALTH_RELAY_STATE: path.join(tmp, "st3.json"), STEALTH_RELAY_LOG: path.join(tmp, "r3.log") });
-  let s3 = null; for (let i = 0; i < 50; i++) { s3 = await fetch(RELAY3 + "/relay/stats").then(r => r.json()); if (s3.pay_paused) break; await new Promise(z => setTimeout(z, 100)); }      // audit 1304 L-10: the start-up probe pauses
+  let s3 = null; for (let i = 0; i < 150; i++) { s3 = await fetch(RELAY3 + "/relay/stats").then(r => r.json()); if (s3.pay_paused) break; await new Promise(z => setTimeout(z, 100)); }      // audit 1304 L-10: the start-up probe pauses
   const r4 = await post(RELAY3, await sign(AMOUNT / 2n, FEE, privateKeyToAccount(rk3).address, SP), "9.9.9.4");
   ok("1302 L-3 v5 in STEALTHPAY without STEALTHPAY_V5: stats say version null (the page refuses) and the relayer pauses, nothing sent", s3.stealthpay_version == null && r4.status >= 400 && /not configured as STEALTHPAY_V5/.test(r4.error || "") && (await pub.getTransactionCount({ address: privateKeyToAccount(rk3).address })) === 0, JSON.stringify([s3.stealthpay_version, r4]));
   { const s2 = await fetch(RELAY2 + "/relay/stats").then(r => r.json()), lg3 = fs.readFileSync(path.join(tmp, "r3.log"), "utf8");
     ok("1304 L-10 the pause is sticky and visible: stats pay_enabled false with the reason, an ALERT in the log (start-up probe), on both paused relayers", s3.pay_enabled === false && /not configured as STEALTHPAY_V5/.test(s3.pay_paused || "") && s2.pay_enabled === false && /not a v5 contract/.test(s2.pay_paused || "") && /ALERT payments are paused/.test(lg3), JSON.stringify([s3.pay_paused, s2.pay_paused])); }
+  // audit 1305 L-7: the pause needs STEALTH_PAY_PAUSE_AFTER bad answers in a row; below that a request is refused but payments are NOT paused
+  { const rk4 = generatePrivateKey(); await rpc("anvil_setBalance", [privateKeyToAccount(rk4).address, toHex(10n ** 18n)]);
+    await startRelayer(R4PORT, { STEALTHPAY: V3, STEALTHPAY_V5: v4.address, STEALTH_PAY_PAUSE_AFTER: "1000", STEALTH_PAY_PROBE_GAP_MS: "0", RELAYER_KEY: rk4, STEALTH_RELAY_STATE: path.join(tmp, "st4.json"), STEALTH_RELAY_LOG: path.join(tmp, "r4.log") });
+    const RELAY4 = "http://127.0.0.1:" + R4PORT; await new Promise(z => setTimeout(z, 500));
+    const r5 = await post(RELAY4, await sign(AMOUNT / 2n, FEE, privateKeyToAccount(rk4).address, v4.address), "9.9.9.5"), s4 = await fetch(RELAY4 + "/relay/stats").then(r => r.json()), lg4 = fs.readFileSync(path.join(tmp, "r4.log"), "utf8");
+    ok("1305 L-7 bad identity answers below STEALTH_PAY_PAUSE_AFTER: the request is refused ('not confirmed yet'), payments are NOT paused (pay_enabled true), a WARN and no ALERT, nothing sent",
+      r5.status >= 400 && /not confirmed yet/.test(r5.error || "") && s4.pay_enabled === true && !s4.pay_paused && /WARN pay contract identity not confirmed/.test(lg4) && !/ALERT payments are paused/.test(lg4) && (await pub.getTransactionCount({ address: privateKeyToAccount(rk4).address })) === 0, JSON.stringify([r5, s4.pay_paused])); }
   ok("wrong STEALTHPAY_V5 (a v4) -> payments paused, nothing sent", r3.status >= 400 && /not a v5 contract|paused/.test(r3.error || "") && (await pub.getTransactionCount({ address: privateKeyToAccount(rk2).address })) === 0, JSON.stringify(r3));
 
   // 4. indexer with STEALTHPAY_V5: both announcements stored with their own payers
