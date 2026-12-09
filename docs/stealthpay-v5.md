@@ -80,11 +80,15 @@ reading a wrong answer).
 - The latch-before-verification argument relies on the token (I-1): it reverts unless `auth.from` signed, requires
   `to == msg.sender`, uses each `(from, nonce)` once and rejects a zero signer. Known for USDC; for USDG it must be
   shown by a fork test against the real token before Robinhood Chain is switched (section 8).
-- The relayer accepts only an ECDSA signature that recovers to `from`. That does not keep wallets with code out: an
-  EIP-7702-delegated EOA signs with its own key and passes, and on a token that checks signers with code through
-  ERC-1271 the wallet's code decides at inclusion time. Neither the contract nor the relayer reads `getCode(from)`, so
-  such a payer can make the relayer's transaction revert at the relayer's gas cost; only the payer's own payment is
-  affected (the documented self-griefing residual, audit 1304 L-14). Contract wallets should use `payToken`. `NotFresh` covers four cases (low address, the contract,
+- The relayer accepts only an ECDSA signature that recovers to `from`, but USDC checks a signer that has code through
+  ERC-1271, not ECDSA. Shown on a Base fork (09.12, audit 1305 L-3): a payer with an EIP-7702 delegation signs a valid
+  ECDSA authorization, the relayer's check passes, and USDC reverts with "FiatTokenV2: invalid signature". The relayer's
+  gas estimate catches it, so the request is refused before anything is sent ("the transaction would fail on chain").
+  Such payers (and contract wallets) cannot use the gasless path; they use `payToken`. A delegation set between the
+  estimate and inclusion makes the relayer's transaction revert at its gas cost (self-griefing, audit 1304 L-14).
+- The holder of a stealth address X can make payments to X revert by giving X an EIP-7702 delegation (X then has code,
+  `NotFresh`). Only the holder of X can do this, to payments to itself (audit 1305 L-2); receivers should not leave a
+  delegation on a one-time address. `NotFresh` covers four cases (low address, the contract,
   an address with code, a used pair); off-chain code reads `usedBy` to tell them apart (I-4).
 
 ## 5. Indexer, relayer and web: what changes
@@ -159,6 +163,11 @@ again, and `vm.envOr` also reads a project `.env`; a set `DEPLOYER_KEY` takes pr
 So the gate is a guard against a mistyped command, not a control: the on-chain step below follows every broadcast and
 every resume (audit 1304 L-15).
 
+Run the script only through `ops/deploy_v5.sh` (audit 1305 L-4/L-5): it takes the signer from a key file and hands it to
+forge explicitly (the script refuses an environment `DEPLOYER_KEY`, which forge would also read from a project `.env`;
+`.env` and `*.env` are git-ignored), passes `EXPECT_DEPLOYER` (checked against the script's sender on broadcast), refuses
+`resume` without the confirm phrase (forge 1.6 does not run `run()` on `--resume`, checked on a fork) and refuses chain
+4663 until the USDG test below has passed (L-6). Production runbook: `ops/deploy_v5_base.md`.
 `script/DeployStealthPayV5.s.sol` simulates by default; `--broadcast` additionally needs
 `V5_DEPLOY_CONFIRM=deploy-v5-<chainid>`, passed inline on the broadcast command only (never exported or kept in a sourced
 file); prefer a keystore or hardware signer to `DEPLOYER_KEY` (audit 1302 I-5). The token and announcer come from a

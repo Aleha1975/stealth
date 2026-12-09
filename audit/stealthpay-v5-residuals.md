@@ -1,4 +1,4 @@
-# StealthPay v5 and st3 links: status of audits 1302 and 1304 and accepted residuals
+# StealthPay v5 and st3 links: status of audits 1302, 1304 and 1305 and accepted residuals
 
 Code: branch `v5-st3`. StealthPay v5 (`src/StealthPayV5.sol`) is NOT deployed; `web/chains.js` `stealthPayV5` and
 `server/chains.json` `stealthpay_v5` stay empty. Design and rollback: `docs/stealthpay-v5.md`; st3: `docs/pq-seed-v3.md`.
@@ -94,3 +94,43 @@ Code: branch `v5-st3`. StealthPay v5 (`src/StealthPayV5.sol`) is NOT deployed; `
   block-rate span: worst case is a "check before paying again" message. **I-6 (rest)** fragment in browser history,
   Announcer copies counted as unverified rows: by design. **I-7** different amount for one nonce: self-inflicted, nothing
   double-spent. **I-8** reverting `TOKEN()`/`ANNOUNCER()` read: fails closed. **I-9** Solidity notes: by design.
+
+## Audit 1305 (clean round: 0 Critical, 0 High, 0 Medium; code 9c88d71)
+
+### Fixed before the Base deployment
+
+| Finding | Change | Test |
+|---|---|---|
+| L-4 env `DEPLOYER_KEY` overrides the signer; `.env` not ignored | The script refuses an env `DEPLOYER_KEY`, requires `EXPECT_DEPLOYER` = sender on broadcast and logs the deployer; `ops/deploy_v5.sh` hands the key to forge as `--private-key` and unsets it; `.env` / `*.env` git-ignored | `test/DeployStealthPayV5.t.sol`, `server/test_deploy_v5.py` |
+| L-5 `--resume` skips the checks | Confirmed on forge 1.6 (a resume does not run `run()`); `ops/deploy_v5.sh` refuses resume (and broadcast) without the confirm phrase, and a second broadcast while a saved sequence exists | `server/test_deploy_v5.py` |
+| L-6 chain 4663 accepted before the USDG test | `tokenFor(4663)` reverts; the wrapper accepts 8453 only | `test/DeployStealthPayV5.t.sol`, `server/test_deploy_v5.py` |
+| L-7 one odd answer pauses the relayer | The pause needs `STEALTH_PAY_PAUSE_AFTER` (default 3) bad identity answers in a row; below that a request is refused with "not confirmed yet" and a WARN; a good answer resets; the start-up probe reads up to that many times | `server/test_v5_e2e.mjs` "1305 L-7" |
+
+### Accepted / documented, with reasons
+
+- **L-1 a signed authorization outlives a failed submission.** The contract is frozen for this deployment (no source change
+  after a clean audit). The relayer refuses v5 authorizations longer than 15 min (+120 s), the page signs 900 s and, on an
+  unconfirmed failure, tells the payer the signature stays valid until HH:MM and not to pay again before then (1304 L-6/L-7).
+  An on-chain window cap or a page-side `cancelAuthorization` belongs to the next contract version.
+- **L-2 the holder of X can block payments to X with a 7702 delegation.** Self-inflicted by the receiver; documented in
+  `docs/stealthpay-v5.md` section 4 (the contract header sentence stays as is: no source change). A separate error for
+  "address has code" belongs to the next version.
+- **L-3 7702-delegated payers on USDC.** Confirmed on a Base fork: USDC checks the delegated payer through ERC-1271 and
+  reverts; the relayer's estimate refuses it before sending, so no relayer gas is lost. Docs corrected. A `getCode(from)`
+  read in the page (to steer such payers to `payToken` with a clear message) is a page change for a later round.
+- **L-8 database without `pay_contracts` adopts a new contract.** Only the first start of the guard on a pre-guard database
+  is affected; the Base cutover (`ops/deploy_v5_base.md` step 4c) re-reads from the v5 deploy block with `--rewind`
+  instead of relying on `STEALTH_NEW_PAY_FROM_BLOCK`.
+- **L-9 `payer_rule` set although rows were skipped.** A skipped row has no readable receipt; `--refill-payers` prints
+  `checked`/`changed`, and the cutover runs it once by hand. Counting skipped rows is a small indexer change for later.
+- **L-10 `STEALTH_NEW_PAY_FROM_BLOCK` not checked against head / not per contract.** Operator input used once in the
+  runbook, with the deploy block read from the broadcast receipt; not used at all in the Base cutover (see L-8).
+- **L-11 a fragment change during the send flow.** The payment still goes to the receiver the user confirmed; only the
+  screen changes. An in-flight lock for `onUrlTo` is a page change for a later round.
+- **L-12 an opener window can swap the receiver in place.** The user still confirms; st3 links show the fingerprint in
+  the confirmation. `Cross-Origin-Opener-Policy: same-origin` is a server (nginx) change, outside this round's no-server
+  rule; listed for the next nginx deploy.
+- **I-1 to I-8.** Informational; no change: shared ERC-1271 wallets (I-1), 1-wei announcements and copied keys (I-2,
+  the scanner keeps all rows), the address floor as a sanity check (I-3), exact balance checks vs. a fee-on-transfer
+  upgrade (I-4, fails closed), shared callers (I-5, known), relayer state gaps (I-6, fail closed), indexer alert
+  precision and `/known` closed during a rewind (I-7, documented in the runbook), page notes (I-8).
