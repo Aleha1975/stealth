@@ -254,3 +254,12 @@ export function secretFromPhrase(text, words) {
   return m;
 }
 export const newSt3Secret = () => { const m = new Uint8Array(32); globalThis.crypto.getRandomValues(m); return m; };
+/** audit 1302 L-13: true when m's phrase would ALSO pass the BIP-39 checksum (SHA-256(m)[0] equals our check byte, 1 secret in 256). Such a phrase looks like a 24-word
+ *  wallet seed, and a wallet seed typed into Restore would be taken as an st3 secret. The page draws a new secret at creation and refuses such a phrase at restore,
+ *  so a real wallet seed is refused with certainty. Async (WebCrypto SHA-256). */
+export async function st3SeedClash(m) {
+  const h = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", m));
+  return h[0] === phraseCheck(m);
+}
+/** A new st3 secret whose phrase can never pass as a BIP-39 wallet seed (audit 1302 L-13). */
+export async function newSt3SecretSafe() { for (;;) { const m = newSt3Secret(); if (!(await st3SeedClash(m))) return m; } }

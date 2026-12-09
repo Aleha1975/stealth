@@ -231,14 +231,14 @@ try {
   const metaV1 = (await R.text("meta-v1")).trim();
   ok("receiver: meta-address is v2 st2:" + CH + ":<base64url 1250 bytes>", new RegExp("^st2:" + CH + ":[A-Za-z0-9_-]{1667}$").test(meta), meta.slice(0, 20) + "…");
   ok("receiver: v1 meta-address still shown", new RegExp("^st:" + CH + ":0x[0-9a-f]{132}$", "i").test(metaV1));
-  ok("receiver: pay link is SITE/stealth/app.html?" + (CH === "rh" ? "" : "chain=" + CH + "&") + "to=<v2 meta> (rh is the default chain)", link === SITE + "/stealth/app.html?" + (CH === "rh" ? "" : "chain=" + CH + "&") + "to=" + meta, link.slice(0, 60) + "…");
+  ok("receiver: pay link is SITE/stealth/app.html" + (CH === "rh" ? "" : "?chain=" + CH) + "#to=<v2 meta> (rh is the default chain; audit 1302 L-16: the link travels in the fragment)", link === SITE + "/stealth/app.html" + (CH === "rh" ? "" : "?chain=" + CH) + "#to=" + meta, link.slice(0, 60) + "…");
   const rKeys = { sig: (R.counts.eth_signTypedData_v4 || 0) - (r0.eth_signTypedData_v4 || 0), tx: (R.counts.eth_sendTransaction || 0) - (r0.eth_sendTransaction || 0) };
   ok("receiver keys: 2 wallet signatures (first time on this browser: the same request twice, audit 1086 M-3), 0 transactions", rKeys.sig === 2 && rKeys.tx === 0 && R.signed[0] === "StealthKeys" && R.signed[1] === "StealthKeys", JSON.stringify(rKeys) + " " + R.signed);
   await R.click("#copy-link");
   { const okc = await until(async () => /Link copied/.test(await R.text("recv-hint")), "copy link", 5000, 100).catch(() => false); ok("copy link button works", !!okc, "hint=" + await R.text("recv-hint")); }
 
   // ---- 2. payer pays 5 gasless to the v2 link, with an encrypted note
-  await Y.goto(SITE + "/stealth/app.html?chain=" + CH + "&to=" + encodeURIComponent(meta));
+  await Y.goto(link);      // the receiver's own pay link (#to=, audit 1302 L-16); the v1 payment below still opens an old ?to= link
   ok("payer: deep link fills recipient and opens Pay tab", (await Y.eval("document.getElementById('to-meta').value")) === meta && !(await Y.eval("document.getElementById('pane-pay').hidden")));
   await Y.type("amount", "5"); await Y.type("memo", "invoice 42 ✓");
   const y0 = Y.wallet(), pm = Y.dialogs.length;

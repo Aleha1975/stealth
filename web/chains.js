@@ -104,6 +104,35 @@ export function pqSchemeNote(version, chain) {
   if (chain && chain.pq) return "Classic scheme: this is an older (v1) link, paid without the quantum-private layer. Ask the receiver for a new link to pay quantum-private.";
   return "Classic scheme.";
 }
+/** audit 1302 M-3: the st3 fingerprint is the payer's only defence against a link swapped on the way (docs/pq-seed-v3.md section 4): it is shown under the
+ *  "to" field and in the confirmation, always for the link that is actually paid. "" when there is none (st2 / v1 links carry no fingerprint). */
+export function st3FpText(fp) {
+  return fp ? "Receiver's link fingerprint: " + fp + ". Compare all 20 characters with the receiver over another channel (a call, a chat you trust) before you pay: a link swapped on the way has another fingerprint." : "";
+}
+/** audit 1302 M-4: the label, note and "older links" text of the receive box. `active` = the st3 set shown as THE link, or null: then the box holds the
+ *  st2 link and NEVER keeps the st3 label, the st3 claim or a fingerprint of an earlier account. */
+export function receiveBoxText(chain, active) {
+  const t3 = st3ReceiveText(chain);
+  if (active && t3) return { label: t3.label, note: t3.note + " Fingerprint: " + active.fp + " (compare it with the payer over another channel).", older: t3.older };
+  const t = pqReceiveText(chain); return { label: t.label, note: t.note, older: "" };
+}
+/** audit 1302 L-11 / L-16: the receiver's link inside what the user pasted. A pay link (http/https) is unwrapped only when it is this page's own site and folder
+ *  (#to= first, then the older ?to=); a bare st:/st2:/st3: link is returned as it is and must pass its own parser (never unwrapped: "st3:..?to=st3:.." is refused there).
+ *  `here` = this page's URL (location.href). Throws on a pay link of another site or one without a receiver link. */
+export function linkFromInput(s, here) {
+  s = String(s || "").trim();
+  if (!/^https?:\/\//i.test(s)) return s;
+  let u; try { u = new URL(s); } catch { throw new Error("That is not a valid link."); }
+  if (here) { const h = new URL(here), dir = p => p.replace(/[^/]*$/, "");
+    if (u.origin !== h.origin || dir(u.pathname) !== dir(h.pathname)) throw new Error("That pay link belongs to another site (" + u.origin + "). Paste the receiver's st2:/st3: link itself, or open their pay link directly."); }
+  const to = new URLSearchParams(u.hash.replace(/^#/, "")).get("to") || u.searchParams.get("to");
+  if (!to) throw new Error("That page link carries no receiver link.");
+  return to.trim();
+}
+/** audit 1302 L-16: the receiver's link of a pay link travels in the fragment (#to=), which the browser never sends to the web server. */
+export function payLinkOf(base, chainKey, defaultKey, link) {
+  return base + "app.html" + (chainKey === defaultKey ? "" : "?chain=" + chainKey) + "#to=" + link;
+}
 /** The contract this page pays through: StealthPay v5 when chain.stealthPayV5 is set (a valid address), else chain.stealthPay. -> { address, v5 } */
 export function payContractOf(chain) {
   const v5 = String((chain && chain.stealthPayV5) || "").trim();
@@ -122,9 +151,10 @@ export function chainOfMeta(s) {
   const m = String(s).trim().match(/^st[23]?:([a-z0-9]+):/);
   return m ? chainByKey(m[1]) : null;
 }
-export function pickChain(search = (typeof location !== "undefined" ? location.search : "")) {
-  const q = new URLSearchParams(search);
-  return chainByKey(q.get("chain")) || chainOfMeta(q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
+export function pickChain(search, hash = "") {
+  if (search === undefined) { search = typeof location !== "undefined" ? location.search : ""; hash = typeof location !== "undefined" ? location.hash : ""; }      // no argument = this page's own URL (query and fragment)
+  const q = new URLSearchParams(search), h = new URLSearchParams(String(hash || "").replace(/^#/, ""));      // audit 1302 L-16: the link may be in the fragment
+  return chainByKey(q.get("chain")) || chainOfMeta(h.get("to") || q.get("to") || "") || CHAINS[DEFAULT_CHAIN];
 }
 /** wallet_addEthereumChain parameters. */
 export const addChainParams = c => ({ chainId: c.chainHex, chainName: c.name, nativeCurrency: { name: c.native.name, symbol: c.native.symbol, decimals: c.native.decimals }, rpcUrls: [...new Set([c.rpc, ...(c.rpcs || [])])], blockExplorerUrls: [c.explorer] });
