@@ -1,0 +1,69 @@
+Loophole private payments - audit brief: StealthPay v5 + st3 links + config wiring
+Repository: github.com/Aleha1975/stealth (public), branch v5-st3 (from prod-pq d919ca0), code at commit 1ea9c9f.
+Nothing here is deployed. v4 (Base 0x110D64f51bA58EA3d8b32a7c104df12Dbe6EBEcf) stays live and unchanged.
+
+WHAT THE SYSTEM DOES
+Payers send USDC/USDG or ETH to one-time (ERC-5564) stealth addresses through StealthPay, which moves the money and
+announces it in one transaction (gasless path: one EIP-3009 signature, submitted by our relayer). Receivers scan in the
+browser. The "quantum-private" scheme (id 0x4C5051) adds ML-KEM-768 next to ECDH so that the
+link between a payment and its receiver is protected against an attacker who starts from the public link and the chain.
+Funds always stay under ordinary ECDSA keys; no claim of full quantum security is made.
+
+SCOPE
+1. src/StealthPayV5.sol (new contract; diff it against src/StealthPay.sol = deployed v4).
+   Tests: test/StealthPayV5.t.sol, test/ForkV5.t.sol; deploy script script/DeployStealthPayV5.s.sol.
+2. st3 links: web/stealth-pq.js (section "link version st3" at the end, plus the oldTag flag and the st3 branch of
+   parseAnyMeta), web/app.js (receive: Create/Restore, scan key sets, row labels; pay: st3 accepted/refused),
+   web/app.html (st3 box), web/chains.js (st3 texts, pqRowLabel, st3Refusal). Design: docs/pq-seed-v3.md (status lists
+   what is built). Reference vectors: server/pq_ref.py -> web/pq_vectors.json ("kind": "st3"); tests server/test_pq.mjs
+   section 9, server/test_web_units.mjs.
+3. Config wiring of v5: web/chains.js stealthPayV5 + payContractOf, web/pay-auth.js usedByCall/freshCall,
+   web/chain-read.js foldRow, server/chains.json stealthpay_v5, server/relayer.mjs (freshRead, VERSION check),
+   server/stealth_indexer.py (STEALTHPAY_V5). Both config values are empty in this commit. Test: server/test_v5_e2e.mjs.
+
+CHANGE 1: STEALTHPAY V5 (audit 1161 M-1 / 1295 M-1)
+Problem in v4: the freshness latch used[stealth] is set by the first payment to an address, from anyone. Whoever sees a
+pending payment to X (relayer, anyone shown the signed request, the sequencer) sends payETH{value: 1}(X) first; the real
+payment reverts NotFresh and a gasless signature is lost. No funds lost, but payments can be blocked at will.
+Fix: the latch is usedBy[stealth][payer]. payer = msg.sender for payToken and payETH, auth.from (the EIP-3009 signer,
+not the submitter) for payWithAuthorization. A third party can only latch pairs where it is the payer, so it cannot
+block anyone else. The same payer still cannot pay the same address twice (honest-client reuse guard).
+Given up on purpose: "one payment per stealth address". A third party that knows X can add its own payment to X (as
+with any plain transfer). The receiver's page lists every announcement of an address and refuses a withdrawal to any
+of its payers.
+Unchanged: ABI of the pay functions, paymentNonce formula (includes address(this)), events and metadata, scheme rule,
+blob length rules, one TOKEN per deployment, exact-amount checks, reentrancy lock. Added VERSION() = 5; used(address)
+replaced by usedBy(address,address).
+Gas (execution, same conditions): payToken 105,133 -> 105,288; payETH 106,758 -> 106,913;
+payWithAuthorization 174,736 -> 175,057. Rationale and rejected options: docs/stealthpay-v5.md.
+
+CHANGE 2: ST3 LINKS (audit 1295 H-1 and L-8)
+Problem: st2 derives the ML-KEM key from a deterministic wallet signature, so whoever later breaks the wallet's ECDSA
+key re-creates every key and finds every payment; st2 links have no checksum.
+Fix (mode 3a of docs/pq-seed-v3.md): a random 32-byte secret m, shown once as a 24-word privacy phrase (BIP-39 words,
+own checksum byte so a wallet seed is refused), typed back in full before the link appears. d, z = keccak(label || m ||
+account); spend3/view3 = keccak(label || m || canonical r||s) mod n. Link st3:<chain>:base64url(0x03 || spend || view ||
+ek || 4-byte keccak checksum over length-prefixed chain and payload); strict canonical base64url, known chain only,
+curve checks, FIPS 203 modulus check on ek[0:1152]; 80-bit fingerprint. No local copy: m and the phrase are never
+stored; only public fingerprints are kept. Scan tries the st2 keys and every st3 set; rows are labelled by the set that
+matched. Payers accept st2 and st3; st3 is refused before signing on chains without the PQ scheme.
+
+THREAT MODEL
+Attackers: (a) anyone watching pending transactions or relayed requests (front-running, dust, copied blobs);
+(b) the relayer operator (sees requests in clear, may refuse or delay); (c) a hostile indexer (balances come from
+the chain); (d) a future attacker who breaks secp256k1, including the
+receiver's wallet key, starting from public data; (e) whoever relays a link (may damage or replace it).
+Assumptions: TOKEN implements EIP-3009 as specified; the browser and the vendored noble libraries are not compromised.
+
+QUESTIONS WE WOULD LIKE ANSWERED
+- Can anyone other than the payer set usedBy[X][payer], on any path or via reentrancy or a malicious token?
+- Does giving up one-payment-per-address create a new way to lose funds, mislead the receiver or link payers?
+- Is keying payWithAuthorization's latch on auth.from before the token verifies the signature safe in all revert paths?
+- st3: derivation, checksum and parser rules, phrase encoding, and whether any st3 secret reaches storage or the network.
+- Config wiring: can the page and relayer disagree on the contract and lose a signature or funds?
+
+OUT OF SCOPE
+Deployed v3/v4 contracts and their accepted residuals (audit/stealthpay-v3-residuals.md, -v4-residuals.md); the Zcash
+hop and private withdraw (web/zec-*.js, private-withdraw.js); relayer budget/fee logic not touched here; ops/nginx;
+st3 parts not built yet (encrypted backup file, passphrase or passkey local copy, mode 3b, Argon2id); post-quantum
+control of funds (not a goal); payer-side self-griefing of its own relayed call (documented residual).
