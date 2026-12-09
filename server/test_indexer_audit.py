@@ -814,7 +814,7 @@ ethmeta = "0x11" + "d0e30db0" + "ee" * 20 + w(10 ** 15)
 rp = lambda rc, li, meta: m._payer_from({"tx": TX(1), "stealth": S(1), "caller": V3, "log_index": li, "meta": meta}, rc)
 A = {"from": ROUTER, "to": ROUTER, "logs": [trl(0, ATT, V3, 1), aul(1, PAYER), trl(2, PAYER, V3, 5_100_000), trl(3, V3, FEEW, 100_000), trl(4, V3, S(1), 5_000_000)]}
 check("1302 M-2 path A: a 1-unit Transfer to the pay contract BEFORE the payer's authorized payment does not hide the payer", rp(A, 5, tokmeta(5_000_000)) == PAYER)
-check("1302 M-2 path A: the old first-Transfer rule would have named the attacker (fallback without a log position)", rp(A, None, tokmeta(5_000_000)) == ATT)
+check("1304 I-3 without the announcement's log position nobody is named (the old first-Transfer rule named the attacker)", rp(A, None, tokmeta(5_000_000)) == "")
 A0 = {"from": ROUTER, "to": ROUTER, "logs": [trl(0, VIC, V3, 0), aul(1, PAYER), trl(2, PAYER, V3, 5_000_000), trl(3, V3, S(1), 5_000_000)]}
 check("1302 M-2 a zero-value Transfer of any address to the pay contract is ignored", rp(A0, 4, tokmeta(5_000_000)) == PAYER)
 AM = {"from": ROUTER, "to": ROUTER, "logs": [aul(0, ATT), trl(1, PAYER, V3, 5_000_000), trl(2, V3, S(1), 5_000_000)]}
@@ -838,7 +838,7 @@ pc = m.db(); m.put_row(pc, dict(scheme=1, eph="0x02" + "ab" * 32, meta=tokmeta(5
 check("1302 M-5 the first v5 row records v5 as a served pay contract", V5X in json.loads(pc.execute("SELECT v FROM meta WHERE k='pay_contracts'").fetchone()[0])); pc.close()
 os.environ.pop("STEALTHPAY_V5", None)
 try: load(STEALTH_DB=dbp); r = False
-except SystemExit as e: r = "STEALTHPAY_LEGACY" in str(e) and V5X in str(e)
+except SystemExit as e: r = "append them to STEALTHPAY" in str(e) and V5X in str(e)
 check("1302 M-5 restart with v5 removed from the config (the old rollback): refused, names the address and the fix", r)
 try: load(STEALTH_DB=dbp, STEALTHPAY_V5=""); r = False
 except SystemExit: r = True
@@ -852,6 +852,34 @@ try: load(STEALTH_DB=dbp, STEALTH_DROP_PAY_CONTRACTS=V5X); r = True
 except SystemExit: r = False
 os.environ.pop("STEALTH_DROP_PAY_CONTRACTS", None)
 check("1302 M-5 a deliberate drop (STEALTH_DROP_PAY_CONTRACTS) is possible", r)
+
+# ---- audit 1304 M-2: a pay contract new to a running database (payments indexed while it was not configured) and the wrong-way rollback
+dbq = os.path.join(tempfile.mkdtemp(), "m2.db")
+m = load(STEALTH_DB=dbq)                                   # v3 only; a fresh DB records its configured contracts at once
+pc = m.db(); pc.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('head','500')")
+pc.execute("INSERT INTO ann(block,tx,log_index,scheme,stealth,caller,eph,meta,view_tag,payer,paid) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (300, TX(31), 4, 1, S(31), V5X, "0x02" + "ab" * 32, tokmeta(5_000_000), "0x11", "0x" + "ee" * 20, None))      # a scheme-1 v5 row stored with tx.from (the relayer) as payer
+pc.commit(); check("1304 M-2 configured contracts are recorded at start-up, not on the first row", json.loads(pc.execute("SELECT v FROM meta WHERE k='pay_contracts'").fetchone()[0]) == [V3]); pc.close()
+try: load(STEALTH_DB=dbq, STEALTHPAY_V5=V5X); r = False
+except SystemExit as e: r = "new to this database" in str(e) and "STEALTH_NEW_PAY_FROM_BLOCK" in str(e)
+check("1304 M-2 a contract new to a database that already has a head: start refused until its deploy block is given", r)
+m = load(STEALTH_DB=dbq, STEALTHPAY_V5=V5X, STEALTH_NEW_PAY_FROM_BLOCK="200")
+pc = m.db(); hd = pc.execute("SELECT v FROM meta WHERE k='head'").fetchone()[0]; py = pc.execute("SELECT payer, paid FROM ann WHERE caller=?", (V5X,)).fetchone()
+st = json.loads(pc.execute("SELECT v FROM meta WHERE k='pay_contracts'").fetchone()[0]); pc.close()
+check("1304 M-2 with STEALTH_NEW_PAY_FROM_BLOCK the head goes back to the deploy block, the contract's rows get payer/paid again, the contract is recorded", hd == "199" and py == (None, None) and V5X in st)
+os.environ.pop("STEALTHPAY_V5", None); os.environ.pop("STEALTH_NEW_PAY_FROM_BLOCK", None)
+dbr = os.path.join(tempfile.mkdtemp(), "m2b.db")
+m = load(STEALTH_DB=dbr, STEALTHPAY_V5=V5X)                 # v5 configured, no v5 row indexed yet
+os.environ.pop("STEALTHPAY_V5", None)
+try: load(STEALTH_DB=dbr); r = False
+except SystemExit as e: r = V5X in str(e)
+check("1304 M-2 wrong-way rollback (v5 configured, no v5 row yet, then removed) is refused", r)
+m = load(STEALTH_DB=os.path.join(tempfile.mkdtemp(), "off.db"), STEALTHPAY_V5="off")
+check("1304 L-12 STEALTHPAY_V5=off switches v5 off explicitly", m.STEALTHPAY == V3 and len(m.PAY_CALLERS) == 1)
+os.environ.pop("STEALTHPAY_V5", None)
+dbo = os.path.join(tempfile.mkdtemp(), "old.db"); m = load(STEALTH_DB=dbo); pc = m.db(); pc.execute("DELETE FROM meta WHERE k='pay_contracts'"); pc.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('head','900')"); pc.commit(); pc.close()
+try: m = load(STEALTH_DB=dbo); r = True
+except SystemExit: r = False
+check("1304 M-2 the first start of the guard on an existing database adopts the configured set (no re-read demanded)", r)
 
 print("%d passed, %d failed" % (ok, fail), flush=True)
 os._exit(1 if fail else 0)      # the indexer threads of the fakes are daemons: a normal interpreter exit can abort (Python 3.9, exit 134) after all checks passed
